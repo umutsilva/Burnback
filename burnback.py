@@ -2,12 +2,16 @@
 # don't float cast unless its absolutely necessary. 
 # keep the units consistent throughout the simulation. 
 # use lambdas if they are necessary. 
+# use a single empty line to separate functions and classes.
 
 # DONE
 # +removed consoleState bullshit
 # +remove float casting bullshit
 # +lambdas are ok.
 # NEXT
+# -how is burn time calculated? if simple, add it as a column. 
+# -outputs, each step: add current propellant mass, throat radius, total impulse
+# -outputs, summary: calculate the maximum markers here, use those values in visualization.
 # -accurate volume calculation
 
 from dataclasses import dataclass
@@ -668,32 +672,33 @@ def console_log_grid_ready(t0: float, grid: State_Grid) -> float:
     nx, ny, nz = grid.phi_burn_initial.shape
     print(
         f"\n[GRID] {nx}x{ny}x{nz} voxels (dx={dx:.2f}, dy={dy:.2f}, dz={dz:.2f} mm) "
-        f"initialized in {dt_init:.2f} s"
+        f"initialized in {dt_init:.2f} s\n"
     )
     return time.perf_counter()
 
 def console_on_step(steps: list[Step], t0: float, is_final: bool) -> None:
     step = steps[-1]
-    m_prop_0 = max(steps[0].m_prop_kg, 1e-9)
-
-    if len(steps) == 1:
+    step_no = len(steps) - 1
+    if step_no == 0:
         print(
-            f"{'Elapsed':>8} | {'Prog':>5} | {'t [s]':>7} | {'dt [s]':>8} | {'Web [mm]':>8} | "
-            f"{'Pc [Pa]':>10} | {'F [kN]':>7} | {'Ab [mm²]':>10} | {'Kn [-]':>6} | "
-            f"{'Ign':>3} | {'Brn':>3} | {'Wal':>3} | {'Out':>3} | {'Ext':>3} | {'Ini':>3}"
+            f"{'No':>4} {'Elap':>6} {'Prog':>5} {'t':>6} {'dt':>6} {'w':>6} {'Pc':>8} {'F':>6} {'Ab':>7} {'Kn':>6} {'INI':>4} {'IGN':>3} {'BRN':>3} {'WAL':>3} {'OUT':>3} {'EXT':>3}"
         )
-        print("-" * 133)
+        print(
+            f"{'[-]':>4} {'[s]':>6} {'[%]':>5} {'[s]':>6} {'[s]':>6} {'[mm]':>6} {'[Pa]':>8} {'[kN]':>6} {'[mm2]':>7} {'[-]':>6} {'[-]':>4} {'[-]':>3} {'[-]':>3} {'[-]':>3} {'[-]':>3} {'[-]':>3}"
+        )
+        print("-" * 105)
 
+    m_prop_0 = max(steps[0].m_prop_kg, 1e-9)
     elapsed = time.perf_counter() - t0
     prog_pct = 100.0 if step.geom_burned_out else np.clip((1.0 - step.m_prop_kg / m_prop_0) * 100.0, 0.0, 100.0)
 
     print(
-        f"{elapsed:7.2f}s | {prog_pct:4.1f}% | {step.time_s:7.3f} | {step.dt_s:8.5f} | "
-        f"{step.web_mm:8.2f} | {step.pc_pa:10.0f} | {step.thrust_kn:7.2f} | "
-        f"{step.burning_area_mm2:10.1f} | {step.kn:6.1f} | "
-        f"{int(step.is_igniting):>3} | {int(step.is_burning):>3} | {int(step.wall_hit):>3} | "
-        f"{int(step.geom_burned_out):>3} | {int(step.flame_extinguished):>3} | {int(step.initialized):>3}"
+        f"{step_no:4d} {elapsed:6.3f} {prog_pct:5.1f} {step.time_s:6.3f} {step.dt_s:6.3f} {step.web_mm:6.2f} "
+        f"{step.pc_pa:8.0f} {step.thrust_kn:6.2f} {step.burning_area_mm2:7.0f} {step.kn:6.1f} "
+        f"{int(step.initialized):>3} {int(step.is_igniting):>3} {int(step.is_burning):>3} {int(step.wall_hit):>3} "
+        f"{int(step.geom_burned_out):>3} {int(step.flame_extinguished):>3}"
     )
+
 
 def console_print_summary(t0: float, steps: list[Step], srm: Parameters_SRM) -> None:
     if not steps:
@@ -714,7 +719,7 @@ def console_print_summary(t0: float, steps: list[Step], srm: Parameters_SRM) -> 
 
     print("-" * 133)
     print(
-        f"[SUMMARY] Completed {len(steps)} steps in {total_elapsed:.2f} s | "
+#        f"[SUMMARY] Completed {len(steps)} steps in {total_elapsed:.2f} s | "
         f"Burn Time: {burn_t:.3f} s | Propellant Burned: {m_consumed:.2f} kg"
     )
     print(
