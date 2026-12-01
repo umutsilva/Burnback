@@ -1,15 +1,14 @@
-# DONE
-# remove def prop_rt(...). in its place, use r_gas_j_kgk * t_flame_k
-# keep def prop_burn_rate_m_s(...)
-# remove all unit conversion functions like def srm_p_amb_pa(). when reporting results to the console, use the simulation units.
-# in Parameters_SRM(), define throat_radius_mm instead of throat_diam_mm. 
-# remove def srm_r_throat_init_mm(). it shouldn't be necessary after the above change.
+# REMEMBER THESE!
+# don't float cast unless its absolutely necessary. 
+# keep the units consistent throughout the simulation. 
+# use lambdas if they are necessary. 
 
+# DONE
+# +removed consoleState bullshit
+# +remove float casting bullshit
+# +lambdas are ok.
 # NEXT
-# consoleState ne aq
-# check the lambdas
-# accurate volume calculation
-# float casting bullshit
+# -accurate volume calculation
 
 from dataclasses import dataclass
 import time
@@ -160,26 +159,18 @@ class Step:
     m_prop_kg: float = 0.0
     total_impulse_ns: float = 0.0
     burn_time_s: float = 0.0
+    is_igniting: bool = False
+    is_burning: bool = False
+    wall_hit: bool = False
     geom_burned_out: bool = False
     flame_extinguished: bool = False
-    is_burning: bool = False
     burn_mesh: pv.PolyData | None = None
     fixed_mesh: pv.PolyData | None = None
     initialized: bool = False
 
-@dataclass
-class ConsoleState:
-    t0: float = 0.0
-    header_shown: bool = False
-    m_prop_0: float = 0.0
-    fixed_area_0: float = 0.0
-    initialized_0: bool = False
-    wall_hit_seen: bool = False
-    burnout_seen: bool = False
-
 #Physics & Math Helpers ---
 def prop_burn_rate_m_s(prop: Parameters_Propellant, pc_pa: float, p_amb_pa: float) -> float:
-    return float(prop.burn_a * (pc_pa ** prop.burn_n)) if pc_pa >= p_amb_pa else 0.0
+    return prop.burn_a * (pc_pa ** prop.burn_n) if pc_pa >= p_amb_pa else 0.0
 
 def srm_nozzle_mdot_kg_s(srm: Parameters_SRM, pc_pa: float, at_m2: float, prop: Parameters_Propellant) -> float:
     p_amb = srm.p_amb_pa
@@ -188,27 +179,27 @@ def srm_nozzle_mdot_kg_s(srm: Parameters_SRM, pc_pa: float, at_m2: float, prop: 
     g = prop.gamma
     p_crit = p_amb * ((0.5 * (g + 1.0)) ** (g / (g - 1.0)))
     if pc_pa >= p_crit:
-        return float((pc_pa * at_m2) / prop.c_star)
+        return (pc_pa * at_m2) / prop.c_star
     pr = p_amb / pc_pa
     rt = prop.r_gas_j_kgk * prop.t_flame_k
     term = (2.0 * g / ((g - 1.0) * rt)) * ((pr ** (2.0 / g)) - (pr ** ((g + 1.0) / g)))
-    return float(pc_pa * at_m2 * np.sqrt(max(0.0, term)))
+    return pc_pa * at_m2 * np.sqrt(max(0.0, term))
 
 def srm_erosion_rate_mm_s(srm: Parameters_SRM, pc_pa: float) -> float:
     if srm.throat_erosion_ref_mm_s <= 0.0 or pc_pa <= srm.p_amb_pa:
         return 0.0
     p_ref = max(srm.throat_erosion_p_ref_pa, 1.0)
-    return float(srm.throat_erosion_ref_mm_s * ((pc_pa / p_ref) ** srm.throat_erosion_exp))
+    return srm.throat_erosion_ref_mm_s * ((pc_pa / p_ref) ** srm.throat_erosion_exp)
 
 def circle_area_m2(radius_mm: float) -> float:
-    return float(np.pi * ((radius_mm * 1e-3) ** 2))
+    return np.pi * ((radius_mm * 1e-3) ** 2)
 
 def estimate_eq_pressure_pa(kn: float, prop: Parameters_Propellant, srm: Parameters_SRM) -> float:
     p_amb = srm.p_amb_pa
     if kn <= 0.0:
         return p_amb
     pc_eq = (prop.rho_p * prop.burn_a * prop.c_star * kn) ** (1.0 / (1.0 - prop.burn_n))
-    return float(max(pc_eq, p_amb))
+    return max(pc_eq, p_amb)
 
 # --- Geometry & Grid Construction ---
 def initialize_2d_profiles(params: Geometry_Grain, sim: Parameters_Simulation):
@@ -274,8 +265,8 @@ def initialize_grain_sdfs(
     """Evaluate 3D (phi_envelope, d_fixed, phi_burn_initial) from 2D profile + optional 3D finocyl."""
     poly, burn_geom, fixed_geom = initialize_2d_profiles(params, sim)
 
-    z_min, z_max = float(Z[0, 0, 0]), float(Z[0, 0, -1])
-    r_max = float(np.max(rad))
+    z_min, z_max = Z[0, 0, 0], Z[0, 0, -1]
+    r_max = np.max(rad)
     z_1d = np.linspace(z_min, z_max, max(Z.shape[2] * 4, 600))
     r_1d = np.linspace(0.0, r_max, max(int(r_max / 0.25), 400))
 
@@ -300,7 +291,9 @@ def initialize_grain_sdfs(
     phi_burn_2d = np.where(in_void_2d, -d_burn_2d, d_burn_2d)
 
     query_zr = np.column_stack((Z.ravel(), rad.ravel()))
-    to_3d = lambda field: interpn((z_1d, r_1d), field, query_zr, bounds_error=False, fill_value=None).reshape(Z.shape)
+
+    def to_3d(field: np.ndarray) -> np.ndarray:
+        return interpn((z_1d, r_1d), field, query_zr, bounds_error=False, fill_value=None).reshape(Z.shape)
 
     phi_envelope = to_3d(phi_env_2d)
     d_fixed = to_3d(d_fixed_2d)
@@ -363,7 +356,7 @@ def extract_surface(
 ) -> dict | None:
     """Extract burning area (mm^2), fixed area (mm^2), volume (mm^3), and optional PyVista meshes."""
     phi = np.minimum(grid.phi_envelope, grid.phi_burn_initial - web_mm)
-    web_rem_mm = float(np.max(phi))
+    web_rem_mm = np.max(phi)
     if np.min(phi) >= 0.0 or web_rem_mm <= 0.0:
         return None
 
@@ -372,7 +365,10 @@ def extract_surface(
 
     # Classify at vertices first, then take majority per triangle for cleaner surface boundaries
     vert_coords = ((verts - grid.origin) / np.asarray(grid.spacing)).T
-    interp_v = lambda arr: map_coordinates(arr, vert_coords, order=1, mode="nearest")
+
+    def interp_v(arr: np.ndarray) -> np.ndarray:
+        return map_coordinates(arr, vert_coords, order=1, mode="nearest")
+
     v_env = interp_v(grid.phi_envelope)
     v_burn = interp_v(grid.phi_burn_initial) - web_mm
     v_dfix = interp_v(grid.d_fixed)
@@ -389,10 +385,10 @@ def extract_surface(
     tri_areas = 0.5 * np.linalg.norm(np.cross(p2 - p1, p3 - p1), axis=1)
 
     result = {
-        "burning_area_mm2": float(np.sum(tri_areas * burning_mask)),
-        "fixed_area_mm2": float(np.sum(tri_areas * fixed_mask)),
+        "burning_area_mm2": np.sum(tri_areas * burning_mask),
+        "fixed_area_mm2": np.sum(tri_areas * fixed_mask),
         "web_rem_mm": web_rem_mm,
-        "vol_mm3": float(np.abs(np.sum(np.einsum("ij,ij->i", np.cross(p1, p2), p3) / 6.0))),
+        "vol_mm3": np.abs(np.sum(np.einsum("ij,ij->i", np.cross(p1, p2), p3) / 6.0)),
     }
     if build_meshes:
         result["burn_mesh"] = mesh_to_polydata(verts, faces[burning_mask])
@@ -442,7 +438,7 @@ def integrate_chamber_pressure(
         k3 = dp_dt(a_mid, p + 0.5 * h * k2)
         k4 = dp_dt(a1, p + h * k3)
         p = max(p_amb, p + (h / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4))
-    return float(p)
+    return p
 
 def populate_step_geometry(step: Step, geom: dict | None, was_extinguished: bool) -> None:
     """Assign geometry and combustion state fields on a Step from extracted surface data."""
@@ -465,14 +461,20 @@ def populate_step_geometry(step: Step, geom: dict | None, was_extinguished: bool
         step.burn_mesh = None if step.flame_extinguished else geom["burn_mesh"]
         step.fixed_mesh = geom["fixed_mesh"]
 
-def populate_step_ballistics(step: Step, prev: Step | None, ctx: SimContext) -> None:
-    """Assign derived ballistic, throat, and cumulative performance fields on a Step."""
+def populate_step_ballistics(step: Step, prev: Step | None, ctx: SimContext, fixed_area_0: float = 0.0) -> None:
+    """Assign derived ballistic, throat, flag, and cumulative performance fields on a Step."""
     sim, prop, srm = ctx.sim, ctx.prop, ctx.srm
     p_amb = srm.p_amb_pa
 
-    step.throat_area_mm2 = float(np.pi * (step.r_throat_mm ** 2))
+    step.throat_area_mm2 = np.pi * (step.r_throat_mm ** 2)
     step.kn = (step.burning_area_mm2 / step.throat_area_mm2) if step.throat_area_mm2 > 0.0 else 0.0
     step.is_burning = (not step.geom_burned_out) and (not step.flame_extinguished) and (step.burning_area_mm2 > 0.0)
+
+    pc_eq = estimate_eq_pressure_pa(step.kn, prop, srm)
+    step.is_igniting = step.is_burning and (step.pc_pa < sim.ignition_pc_fraction * pc_eq)
+
+    f0 = step.fixed_area_mm2 if prev is None else fixed_area_0
+    step.wall_hit = (not step.geom_burned_out) and (step.fixed_area_mm2 > f0 * 1.05 + 10.0)
 
     at_m2 = circle_area_m2(step.r_throat_mm)
     step.thrust_kn = ((srm.cf * step.pc_pa * at_m2) * 1e-3) if step.pc_pa > p_amb else 0.0
@@ -546,7 +548,7 @@ def coupled_pressure_erosion_step(
     )
     return pc_new, pc_pred, r_new
 
-def calculate_next_step(prev: Step, ctx: SimContext) -> Step | None:
+def calculate_next_step(prev: Step, ctx: SimContext, fixed_area_0: float = 0.0) -> Step | None:
     """Advance simulation by one time step from prev, returning a newly initialized Step."""
     if not prev.initialized:
         raise ValueError("Cannot advance from an uninitialized Step.")
@@ -586,7 +588,7 @@ def calculate_next_step(prev: Step, ctx: SimContext) -> Step | None:
             curr.burn_mesh = None
             curr.fixed_mesh = prev.fixed_mesh
 
-        populate_step_ballistics(curr, prev, ctx)
+        populate_step_ballistics(curr, prev, ctx, fixed_area_0)
         curr.initialized = True
         return curr
 
@@ -608,7 +610,7 @@ def calculate_next_step(prev: Step, ctx: SimContext) -> Step | None:
             prev, curr.dt_s, 0.0, v_chamber, True, ctx,
         )
         populate_step_geometry(curr, None, prev.flame_extinguished)
-        populate_step_ballistics(curr, prev, ctx)
+        populate_step_ballistics(curr, prev, ctx, fixed_area_0)
         curr.initialized = True
         return curr
 
@@ -632,117 +634,85 @@ def calculate_next_step(prev: Step, ctx: SimContext) -> Step | None:
 
     geom_new = extract_surface(grid, curr.web_mm, sim, build_meshes=True)
     populate_step_geometry(curr, geom_new, prev.flame_extinguished)
-    populate_step_ballistics(curr, prev, ctx)
+    populate_step_ballistics(curr, prev, ctx, fixed_area_0)
     curr.initialized = True
     return curr
 
 def solve_burnback(
     ctx: SimContext,
-    on_step: Callable[[Step, bool], None] | None = None,
+    t0: float,
+    on_step: Callable[[list[Step], float, bool], None] | None = None,
 ) -> list[Step]:
     """Step through time t = 0..t_end coupling 3D burnback, unsteady Pc, and Pc-coupled throat erosion."""
     step = initialize_first_step(ctx)
+    fixed_area_0 = step.fixed_area_mm2
     steps = [step]
 
     while not is_simulation_done(step, ctx):
-        next_step = calculate_next_step(step, ctx)
+        next_step = calculate_next_step(step, ctx, fixed_area_0)
         if next_step is None:
             break
         if on_step is not None:
-            on_step(step, False)
+            on_step(steps, t0, False)
         step = next_step
         steps.append(step)
 
     if on_step is not None:
-        on_step(step, True)
+        on_step(steps, t0, True)
     return steps
 
 # --- Console Reporting ---
-def console_log_grid_ready(cstate: ConsoleState, grid: State_Grid) -> None:
-    dt_init = time.perf_counter() - cstate.t0
+def console_log_grid_ready(t0: float, grid: State_Grid) -> float:
+    dt_init = time.perf_counter() - t0
     dx, dy, dz = grid.spacing
     nx, ny, nz = grid.phi_burn_initial.shape
     print(
         f"\n[GRID] {nx}x{ny}x{nz} voxels (dx={dx:.2f}, dy={dy:.2f}, dz={dz:.2f} mm) "
         f"initialized in {dt_init:.2f} s"
     )
-    cstate.t0 = time.perf_counter()
+    return time.perf_counter()
 
-def console_format_status(cstate: ConsoleState, step: Step, is_final: bool, ctx: SimContext) -> str:
-    events: list[str] = []
-    if step.time_s == 0.0:
-        events.append("[START]")
+def console_on_step(steps: list[Step], t0: float, is_final: bool) -> None:
+    step = steps[-1]
+    m_prop_0 = max(steps[0].m_prop_kg, 1e-9)
 
-    if not step.is_burning:
-        phase = "BLOWDOWN"
-        if step.geom_burned_out and not cstate.burnout_seen:
-            cstate.burnout_seen = True
-            events.append("[BURNOUT]")
-    else:
-        pc_eq = estimate_eq_pressure_pa(step.kn, ctx.prop, ctx.srm)
-        wall_hit = cstate.initialized_0 and (step.fixed_area_mm2 > cstate.fixed_area_0 * 1.05 + 10.0)
-        if wall_hit and not cstate.wall_hit_seen:
-            cstate.wall_hit_seen = True
-            events.append("[WALL_HIT]")
-
-        if wall_hit:
-            phase = "SLIVER"
-        elif step.pc_pa < ctx.sim.ignition_pc_fraction * pc_eq:
-            phase = "IGN"
-        else:
-            phase = "BURN"
-
-    if is_final:
-        events.append("[END]")
-
-    return f"{phase} {' '.join(events)}".strip()
-
-def console_on_step(cstate: ConsoleState, step: Step, is_final: bool, ctx: SimContext) -> None:
-    if not cstate.initialized_0:
-        cstate.m_prop_0 = max(step.m_prop_kg, 1e-9)
-        cstate.fixed_area_0 = step.fixed_area_mm2
-        cstate.initialized_0 = True
-
-    if not cstate.header_shown:
+    if len(steps) == 1:
         print(
             f"{'Elapsed':>8} | {'Prog':>5} | {'t [s]':>7} | {'dt [s]':>8} | {'Web [mm]':>8} | "
-            f"{'Pc [Pa]':>10} | {'F [kN]':>7} | {'Ab [mm²]':>10} | {'Kn [-]':>6} | {'Status'}"
+            f"{'Pc [Pa]':>10} | {'F [kN]':>7} | {'Ab [mm²]':>10} | {'Kn [-]':>6} | "
+            f"{'Ign':>3} | {'Brn':>3} | {'Wal':>3} | {'Out':>3} | {'Ext':>3} | {'Ini':>3}"
         )
-        print("-" * 112)
-        cstate.header_shown = True
+        print("-" * 133)
 
-    elapsed = time.perf_counter() - cstate.t0
-    if step.geom_burned_out:
-        prog_pct = 100.0
-    else:
-        prog_pct = float(np.clip((1.0 - step.m_prop_kg / cstate.m_prop_0) * 100.0, 0.0, 100.0))
+    elapsed = time.perf_counter() - t0
+    prog_pct = 100.0 if step.geom_burned_out else np.clip((1.0 - step.m_prop_kg / m_prop_0) * 100.0, 0.0, 100.0)
 
-    status = console_format_status(cstate, step, is_final, ctx)
     print(
         f"{elapsed:7.2f}s | {prog_pct:4.1f}% | {step.time_s:7.3f} | {step.dt_s:8.5f} | "
         f"{step.web_mm:8.2f} | {step.pc_pa:10.0f} | {step.thrust_kn:7.2f} | "
-        f"{step.burning_area_mm2:10.1f} | {step.kn:6.1f} | {status}"
+        f"{step.burning_area_mm2:10.1f} | {step.kn:6.1f} | "
+        f"{int(step.is_igniting):>3} | {int(step.is_burning):>3} | {int(step.wall_hit):>3} | "
+        f"{int(step.geom_burned_out):>3} | {int(step.flame_extinguished):>3} | {int(step.initialized):>3}"
     )
 
-def console_print_summary(cstate: ConsoleState, steps: list[Step], srm: Parameters_SRM) -> None:
+def console_print_summary(t0: float, steps: list[Step], srm: Parameters_SRM) -> None:
     if not steps:
         return
-    total_elapsed = time.perf_counter() - cstate.t0
+    total_elapsed = time.perf_counter() - t0
     last = steps[-1]
     pc_arr = np.array([s.pc_pa for s in steps])
     f_arr = np.array([s.thrust_kn for s in steps])
     burn_t = max(last.burn_time_s, 1e-9)
 
-    m_init = cstate.m_prop_0 if cstate.initialized_0 else steps[0].m_prop_kg
-    m_consumed = max(m_init - last.m_prop_kg, 1e-9)
+    m_consumed = max(steps[0].m_prop_kg - last.m_prop_kg, 1e-9)
     isp_s = last.total_impulse_ns / (m_consumed * 9.80665)
     f_avg_kn = (last.total_impulse_ns * 1e-3) / burn_t
-    pc_avg_pa = float(np.trapz(pc_arr, [s.time_s for s in steps]) / burn_t)
+    pc_avg_pa = np.trapz(pc_arr, [s.time_s for s in steps]) / burn_t
 
     rt_final_mm = last.r_throat_mm
     rt_delta_mm = rt_final_mm - srm.throat_radius_mm
 
-    print("-" * 112)
+    print("-" * 133)
     print(
         f"[SUMMARY] Completed {len(steps)} steps in {total_elapsed:.2f} s | "
         f"Burn Time: {burn_t:.3f} s | Propellant Burned: {m_consumed:.2f} kg"
@@ -770,29 +740,29 @@ def ui_extract_markers(
     idx_meop = int(np.argmax(pc_mpa))
     idx_fmax = int(np.argmax(thrust_kn))
     c1_points = [
-        (float(times[idx_meop]), float(pc_mpa[idx_meop]), f"MEOP ({pc_mpa[idx_meop]:.2f} MPa)", "crimson", False),
-        (float(times[idx_fmax]), float(thrust_kn[idx_fmax]), f"F_max ({thrust_kn[idx_fmax]:.2f} kN)", "navy", True),
+        (times[idx_meop], pc_mpa[idx_meop], f"MEOP ({pc_mpa[idx_meop]:.2f} MPa)", "crimson", False),
+        (times[idx_fmax], thrust_kn[idx_fmax], f"F_max ({thrust_kn[idx_fmax]:.2f} kN)", "navy", True),
     ]
 
     burnout_mask = m_prop <= 0.0
     time_events = []
     if np.any(burnout_mask):
-        t_bo = float(times[int(np.argmax(burnout_mask))])
+        t_bo = times[int(np.argmax(burnout_mask))]
         time_events.append((t_bo, f"Burnout ({t_bo:.2f} s)", "black"))
 
     idx_kn_max = int(np.argmax(kns))
-    t0, kn0 = float(times.item(0)), float(kns.item(0))
+    t0, kn0 = times.item(0), kns.item(0)
     c2_points = [
         (t0, kn0, f"Kn_init ({kn0:.0f})", "teal", True),
-        (float(times[idx_kn_max]), float(kns[idx_kn_max]), f"Kn_max ({kns[idx_kn_max]:.0f})", "crimson", True),
+        (times[idx_kn_max], kns[idx_kn_max], f"Kn_max ({kns[idx_kn_max]:.0f})", "crimson", True),
     ]
 
     web_events = []
     if len(fixed_areas) > 1:
-        f0 = float(fixed_areas.item(0))
+        f0 = fixed_areas.item(0)
         sliver_mask = fixed_areas > f0 * 1.05 + 10.0
         if np.any(sliver_mask):
-            w_sliver = float(webs_mm[int(np.argmax(sliver_mask))])
+            w_sliver = webs_mm[int(np.argmax(sliver_mask))]
             web_events.append((w_sliver, f"Wall Contact / Sliver ({w_sliver:.1f} mm)", "purple"))
 
     return time_events, c1_points, c2_points, web_events
@@ -832,13 +802,13 @@ def create_dual_chart(
     chart = pv.Chart2D()
     chart.title, chart.x_label, chart.y_label, chart.grid = title, x_label, y1_label, True
 
-    x0 = float(x_vals.item(0)) if len(x_vals) > 0 else 0.0
-    y1_0 = float(y1_vals.item(0)) if len(y1_vals) > 0 else 0.0
-    y2_0 = float(y2_vals.item(0)) if len(y2_vals) > 0 else 0.0
+    x0 = x_vals.item(0) if len(x_vals) > 0 else 0.0
+    y1_0 = y1_vals.item(0) if len(y1_vals) > 0 else 0.0
+    y2_0 = y2_vals.item(0) if len(y2_vals) > 0 else 0.0
 
-    x_max = float(x_vals[-1]) if len(x_vals) > 0 and x_vals[-1] > 0 else 1.0
-    y1_max = max(float(np.max(y1_vals)) * 1.15, 1e-3)
-    y2_max = max(float(np.max(y2_vals)) * 1.15, 1e-3)
+    x_max = x_vals[-1] if len(x_vals) > 0 and x_vals[-1] > 0 else 1.0
+    y1_max = max(np.max(y1_vals) * 1.15, 1e-3)
+    y2_max = max(np.max(y2_vals) * 1.15, 1e-3)
 
     chart.x_range = [0.0, x_max]
     chart.y_range = [0.0, y1_max]
@@ -970,13 +940,13 @@ def main() -> None:
     prop = Parameters_Propellant()
     srm = Parameters_SRM()
 
-    cstate = ConsoleState(t0=time.perf_counter())
+    t0 = time.perf_counter()
     grid = build_state_grid(Geometry_Envelope(), sim, Geometry_Grain(), Geometry_Finocyl())
-    console_log_grid_ready(cstate, grid)
+    t0 = console_log_grid_ready(t0, grid)
 
     ctx = SimContext(grid=grid, sim=sim, prop=prop, srm=srm)
-    steps = solve_burnback(ctx, on_step=lambda step, is_final: console_on_step(cstate, step, is_final, ctx))
-    console_print_summary(cstate, steps, srm)
+    steps = solve_burnback(ctx, t0, on_step=console_on_step)
+    console_print_summary(t0, steps, srm)
     ui_show_results(steps)
 
 if __name__ == "__main__":
