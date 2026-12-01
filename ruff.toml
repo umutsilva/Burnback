@@ -1,0 +1,9 @@
+[tool.ruff.lint]
+# F = Pyflakes (unused imports/variables)
+# E = pycodestyle errors
+# W = pycodestyle warnings
+# I = isort (import sorting)
+# RET = flake8-return (catches unnecessary single-use variables before return)
+# SIM = flake8-simplify (catches redundant variables and expressions)
+select = ["F", "E", "W", "I", "RET", "SIM"]
+

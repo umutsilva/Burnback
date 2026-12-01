@@ -5,26 +5,25 @@
 # use a single empty line to separate functions and classes.
 
 # DONE
-# +removed consoleState bullshit
-# +remove float casting bullshit
-# +lambdas are ok.
+#
 # NEXT
 # -how is burn time calculated? if simple, add it as a column. 
 # -outputs, each step: add current propellant mass, throat radius, total impulse
 # -outputs, summary: calculate the maximum markers here, use those values in visualization.
 # -accurate volume calculation
 
-from dataclasses import dataclass
 import time
-from typing import Callable, Tuple
+from collections.abc import Callable
+from dataclasses import dataclass
+
 import numpy as np
 import pyvista as pv
 import shapely
+import skfmm
 from scipy.interpolate import interpn
 from scipy.ndimage import map_coordinates
 from shapely.geometry import Point, Polygon
 from skimage.measure import marching_cubes
-import skfmm
 
 @dataclass(frozen=True)
 class Parameters_Simulation:
@@ -80,7 +79,7 @@ class Geometry_Envelope:
 @dataclass(frozen=True)
 class Geometry_Grain:
     # Closed 2D (z, r) [mm] polygon defining the base solid propellant cross-section
-    solid_poly_zr: Tuple[Tuple[float, float], ...] = (
+    solid_poly_zr: tuple[tuple[float, float], ...] = (
         (0.00, 33.2464),
         (0.00, 87.12),
         (131.047, 87.12),
@@ -92,17 +91,17 @@ class Geometry_Grain:
         (945.8972, 33.748),
     )
     # 2D (z, r) [mm] polygons subtracted from solid_poly_zr
-    void_polys_zr: Tuple[Tuple[Tuple[float, float], ...], ...] = (
+    void_polys_zr: tuple[tuple[tuple[float, float], ...], ...] = (
         ((3.00, 58.94), (3.00, 90.00), (-16.00, 90.00), (-16.00, 39.94)),
         ((1326.47, 30.32), (1326.47, 90.00), (1297.47, 90.00), (1297.47, 64.88)),
     )
     # 2D (z_center, r_center, r_minor) [mm] circular voids subtracted from solid_poly_zr
-    void_circles_zr: Tuple[Tuple[float, float, float], ...] = (
+    void_circles_zr: tuple[tuple[float, float, float], ...] = (
         (0.0, 71.5, 11.0),
         (1297.47, 73.40, 5.5),
     )
     # 2D (z, r) [mm] polylines marking inhibited surfaces (buffered by inhibitor_eps_mm)
-    inhibitor_lines_zr: Tuple[Tuple[Tuple[float, float], ...], ...] = (
+    inhibitor_lines_zr: tuple[tuple[tuple[float, float], ...], ...] = (
         (
             (0.00, 87.12),
             (131.047, 87.12),
@@ -113,7 +112,7 @@ class Geometry_Grain:
         ),
     )
     # Optional 2D (z, r) [mm] polygons marking inhibited zones
-    inhibitor_polys_zr: Tuple[Tuple[Tuple[float, float], ...], ...] = ()
+    inhibitor_polys_zr: tuple[tuple[tuple[float, float], ...], ...] = ()
 
 @dataclass(frozen=True)
 class Geometry_Finocyl:
@@ -127,8 +126,8 @@ class Geometry_Finocyl:
 
 @dataclass(frozen=True)
 class State_Grid:
-    axes: Tuple[np.ndarray, np.ndarray, np.ndarray]
-    spacing: Tuple[float, float, float]
+    axes: tuple[np.ndarray, np.ndarray, np.ndarray]
+    spacing: tuple[float, float, float]
     origin: np.ndarray
     phi_envelope: np.ndarray
     d_fixed: np.ndarray
@@ -261,11 +260,11 @@ def initialize_grain_sdfs(
     Z: np.ndarray,
     rad: np.ndarray,
     theta: np.ndarray,
-    spacing: Tuple[float, float, float],
+    spacing: tuple[float, float, float],
     params: Geometry_Grain,
     finocyl: Geometry_Finocyl | None,
     sim: Parameters_Simulation,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Evaluate 3D (phi_envelope, d_fixed, phi_burn_initial) from 2D profile + optional 3D finocyl."""
     poly, burn_geom, fixed_geom = initialize_2d_profiles(params, sim)
 
@@ -533,7 +532,7 @@ def coupled_pressure_erosion_step(
     v_free_1_m3: float,
     is_burning_1: bool,
     ctx: SimContext,
-) -> Tuple[float, float, float]:
+) -> tuple[float, float, float]:
     """Predictor-corrector update for chamber pressure and throat radius over dt."""
     sim, prop, srm = ctx.sim, ctx.prop, ctx.srm
 
@@ -703,7 +702,6 @@ def console_on_step(steps: list[Step], t0: float, is_final: bool) -> None:
 def console_print_summary(t0: float, steps: list[Step], srm: Parameters_SRM) -> None:
     if not steps:
         return
-    total_elapsed = time.perf_counter() - t0
     last = steps[-1]
     pc_arr = np.array([s.pc_pa for s in steps])
     f_arr = np.array([s.thrust_kn for s in steps])
@@ -719,7 +717,6 @@ def console_print_summary(t0: float, steps: list[Step], srm: Parameters_SRM) -> 
 
     print("-" * 133)
     print(
-#        f"[SUMMARY] Completed {len(steps)} steps in {total_elapsed:.2f} s | "
         f"Burn Time: {burn_t:.3f} s | Propellant Burned: {m_consumed:.2f} kg"
     )
     print(
@@ -920,7 +917,7 @@ def ui_show_results(steps: list[Step]) -> None:
         plotter.render()
 
     slider = plotter.add_slider_widget(
-        lambda val: render_step(int(round(val))) if int(round(val)) != state["idx"] else None, [0, len(steps) - 1],
+        lambda val: render_step(round(val)) if round(val) != state["idx"] else None, [0, len(steps) - 1],
         value=0, title="Time Step", fmt="%.0f", pointa=(0.30, 0.05), pointb=(0.70, 0.05), interaction_event="always",
     )
 
