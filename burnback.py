@@ -1,10 +1,12 @@
-#remove def prop_rt(...). in its place, use r_gas_j_kgk * t_flame_k
-#keep def prop_burn_rate_m_s(...)
-#remove all unit conversion functions like def srm_p_amb_pa(). when reporting results to the console, use the simulation units.
-#in Parameters_SRM(), define throat_radius_mm instead of throat_diam_mm. 
-#remove def srm_r_throat_init_mm(). it shouldn't be necessary after the above change.
+# DONE
+# remove def prop_rt(...). in its place, use r_gas_j_kgk * t_flame_k
+# keep def prop_burn_rate_m_s(...)
+# remove all unit conversion functions like def srm_p_amb_pa(). when reporting results to the console, use the simulation units.
+# in Parameters_SRM(), define throat_radius_mm instead of throat_diam_mm. 
+# remove def srm_r_throat_init_mm(). it shouldn't be necessary after the above change.
 
-#future
+# NEXT
+# consoleState ne aq
 # check the lambdas
 # accurate volume calculation
 # float casting bullshit
@@ -58,13 +60,13 @@ class Parameters_Propellant:
 
 @dataclass(frozen=True)
 class Parameters_SRM:
-    throat_diam_mm: float = 50.0
+    throat_radius_mm: float = 25.0
     throat_erosion_ref_mm_s: float = 0.8   # radial erosion rate at reference pressure [mm/s]
-    throat_erosion_p_ref_mpa: float = 7.0  # reference chamber pressure for erosion [MPa]
+    throat_erosion_p_ref_pa: float = 7e6   # reference chamber pressure for erosion [Pa]
     throat_erosion_exp: float = 0.8        # pressure exponent (Bartz convective ~0.8)
     cf: float = 1.45
-    chamber_vol_mm3: float = 3.5e7         # total internal casing + convergent nozzle volume [mm^3]
-    p_amb_mpa: float = 0.1013              # ambient / initial chamber pressure [MPa]
+    chamber_vol_m3: float = 0.035          # total internal casing + convergent nozzle volume [m^3]
+    p_amb_pa: float = 101300.0             # ambient / initial chamber pressure [Pa]
     substeps_ode: int = 20                 # internal substeps per solver step for dPc/dt
 
 @dataclass(frozen=True)
@@ -143,7 +145,6 @@ class Step:
     web_mm: float = 0.0
     web_rem_mm: float = 0.0
     pc_pa: float = 0.0
-    pc_mpa: float = 0.0
     r_throat_mm: float = 0.0
     throat_area_mm2: float = 0.0
     burning_area_mm2: float = 0.0
@@ -177,23 +178,11 @@ class ConsoleState:
     burnout_seen: bool = False
 
 #Physics & Math Helpers ---
-def prop_rt(prop: Parameters_Propellant) -> float:
-    return prop.r_gas_j_kgk * prop.t_flame_k
-
 def prop_burn_rate_m_s(prop: Parameters_Propellant, pc_pa: float, p_amb_pa: float) -> float:
     return float(prop.burn_a * (pc_pa ** prop.burn_n)) if pc_pa >= p_amb_pa else 0.0
 
-def srm_p_amb_pa(srm: Parameters_SRM) -> float:
-    return srm.p_amb_mpa * 1e6
-
-def srm_v_chamber_m3(srm: Parameters_SRM) -> float:
-    return srm.chamber_vol_mm3 * 1e-9
-
-def srm_r_throat_init_mm(srm: Parameters_SRM) -> float:
-    return 0.5 * srm.throat_diam_mm
-
 def srm_nozzle_mdot_kg_s(srm: Parameters_SRM, pc_pa: float, at_m2: float, prop: Parameters_Propellant) -> float:
-    p_amb = srm_p_amb_pa(srm)
+    p_amb = srm.p_amb_pa
     if pc_pa <= p_amb or at_m2 <= 0.0:
         return 0.0
     g = prop.gamma
@@ -201,20 +190,21 @@ def srm_nozzle_mdot_kg_s(srm: Parameters_SRM, pc_pa: float, at_m2: float, prop: 
     if pc_pa >= p_crit:
         return float((pc_pa * at_m2) / prop.c_star)
     pr = p_amb / pc_pa
-    term = (2.0 * g / ((g - 1.0) * prop_rt(prop))) * ((pr ** (2.0 / g)) - (pr ** ((g + 1.0) / g)))
+    rt = prop.r_gas_j_kgk * prop.t_flame_k
+    term = (2.0 * g / ((g - 1.0) * rt)) * ((pr ** (2.0 / g)) - (pr ** ((g + 1.0) / g)))
     return float(pc_pa * at_m2 * np.sqrt(max(0.0, term)))
 
 def srm_erosion_rate_mm_s(srm: Parameters_SRM, pc_pa: float) -> float:
-    if srm.throat_erosion_ref_mm_s <= 0.0 or pc_pa <= srm_p_amb_pa(srm):
+    if srm.throat_erosion_ref_mm_s <= 0.0 or pc_pa <= srm.p_amb_pa:
         return 0.0
-    p_ref = max(srm.throat_erosion_p_ref_mpa * 1e6, 1.0)
+    p_ref = max(srm.throat_erosion_p_ref_pa, 1.0)
     return float(srm.throat_erosion_ref_mm_s * ((pc_pa / p_ref) ** srm.throat_erosion_exp))
 
 def circle_area_m2(radius_mm: float) -> float:
     return float(np.pi * ((radius_mm * 1e-3) ** 2))
 
 def estimate_eq_pressure_pa(kn: float, prop: Parameters_Propellant, srm: Parameters_SRM) -> float:
-    p_amb = srm_p_amb_pa(srm)
+    p_amb = srm.p_amb_pa
     if kn <= 0.0:
         return p_amb
     pc_eq = (prop.rho_p * prop.burn_a * prop.c_star * kn) ** (1.0 / (1.0 - prop.burn_n))
@@ -427,8 +417,8 @@ def integrate_chamber_pressure(
     if dt_step <= 0.0:
         return pc_pa_0
 
-    p_amb = srm_p_amb_pa(srm)
-    rt = prop_rt(prop)
+    p_amb = srm.p_amb_pa
+    rt = prop.r_gas_j_kgk * prop.t_flame_k
     n_sub = max(1, srm.substeps_ode)
     h = dt_step / n_sub
     dv_dt = (v_free_1_m3 - v_free_0_m3) / dt_step
@@ -478,9 +468,8 @@ def populate_step_geometry(step: Step, geom: dict | None, was_extinguished: bool
 def populate_step_ballistics(step: Step, prev: Step | None, ctx: SimContext) -> None:
     """Assign derived ballistic, throat, and cumulative performance fields on a Step."""
     sim, prop, srm = ctx.sim, ctx.prop, ctx.srm
-    p_amb = srm_p_amb_pa(srm)
+    p_amb = srm.p_amb_pa
 
-    step.pc_mpa = step.pc_pa * 1e-6
     step.throat_area_mm2 = float(np.pi * (step.r_throat_mm ** 2))
     step.kn = (step.burning_area_mm2 / step.throat_area_mm2) if step.throat_area_mm2 > 0.0 else 0.0
     step.is_burning = (not step.geom_burned_out) and (not step.flame_extinguished) and (step.burning_area_mm2 > 0.0)
@@ -517,8 +506,8 @@ def initialize_first_step(ctx: SimContext) -> Step:
     step.time_s = 0.0
     step.dt_s = 0.0
     step.web_mm = 0.0
-    step.pc_pa = srm_p_amb_pa(ctx.srm)
-    step.r_throat_mm = srm_r_throat_init_mm(ctx.srm)
+    step.pc_pa = ctx.srm.p_amb_pa
+    step.r_throat_mm = ctx.srm.throat_radius_mm
 
     geom = extract_surface(ctx.grid, 0.0, ctx.sim, build_meshes=True)
     populate_step_geometry(step, geom, was_extinguished=False)
@@ -528,8 +517,7 @@ def initialize_first_step(ctx: SimContext) -> Step:
 
 def is_simulation_done(step: Step, ctx: SimContext) -> bool:
     """Return True if blowdown is complete or t_end has been reached."""
-    p_amb = srm_p_amb_pa(ctx.srm)
-    blowdown_done = (not step.is_burning) and (step.pc_pa <= p_amb * ctx.sim.blowdown_pc_ratio)
+    blowdown_done = (not step.is_burning) and (step.pc_pa <= ctx.srm.p_amb_pa * ctx.sim.blowdown_pc_ratio)
     return bool(blowdown_done or np.isclose(step.time_s, ctx.sim.t_end, atol=ctx.sim.time_eps_s))
 
 def coupled_pressure_erosion_step(
@@ -542,10 +530,9 @@ def coupled_pressure_erosion_step(
 ) -> Tuple[float, float, float]:
     """Predictor-corrector update for chamber pressure and throat radius over dt."""
     sim, prop, srm = ctx.sim, ctx.prop, ctx.srm
-    v_chamber = srm_v_chamber_m3(srm)
 
     ab_0_m2 = prev.burning_area_mm2 * 1e-6
-    v_free_0_m3 = max(v_chamber - prev.vol_mm3 * 1e-9, sim.min_free_vol_m3)
+    v_free_0_m3 = max(srm.chamber_vol_m3 - prev.vol_mm3 * 1e-9, sim.min_free_vol_m3)
     at_0_m2 = circle_area_m2(prev.r_throat_mm)
     at_pred_m2 = circle_area_m2(prev.r_throat_mm + prev.rt_dot_mm_s * dt)
 
@@ -565,8 +552,8 @@ def calculate_next_step(prev: Step, ctx: SimContext) -> Step | None:
         raise ValueError("Cannot advance from an uninitialized Step.")
 
     sim, prop, srm, grid = ctx.sim, ctx.prop, ctx.srm, ctx.grid
-    p_amb = srm_p_amb_pa(srm)
-    v_chamber = srm_v_chamber_m3(srm)
+    p_amb = srm.p_amb_pa
+    v_chamber = srm.chamber_vol_m3
     t_rem = sim.t_end - prev.time_s
 
     curr = Step()
@@ -718,10 +705,10 @@ def console_on_step(cstate: ConsoleState, step: Step, is_final: bool, ctx: SimCo
 
     if not cstate.header_shown:
         print(
-            f"{'Elapsed':>8} | {'Prog':>5} | {'t [s]':>7} | {'dt [ms]':>7} | {'Web [mm]':>8} | "
-            f"{'Pc [MPa]':>8} | {'F [kN]':>7} | {'Ab [cm²]':>8} | {'Kn [-]':>6} | {'Status'}"
+            f"{'Elapsed':>8} | {'Prog':>5} | {'t [s]':>7} | {'dt [s]':>8} | {'Web [mm]':>8} | "
+            f"{'Pc [Pa]':>10} | {'F [kN]':>7} | {'Ab [mm²]':>10} | {'Kn [-]':>6} | {'Status'}"
         )
-        print("-" * 105)
+        print("-" * 112)
         cstate.header_shown = True
 
     elapsed = time.perf_counter() - cstate.t0
@@ -732,9 +719,9 @@ def console_on_step(cstate: ConsoleState, step: Step, is_final: bool, ctx: SimCo
 
     status = console_format_status(cstate, step, is_final, ctx)
     print(
-        f"{elapsed:7.2f}s | {prog_pct:4.1f}% | {step.time_s:7.3f} | {step.dt_s * 1e3:7.2f} | "
-        f"{step.web_mm:8.2f} | {step.pc_mpa:8.3f} | {step.thrust_kn:7.2f} | "
-        f"{step.burning_area_mm2 / 100.0:8.1f} | {step.kn:6.1f} | {status}"
+        f"{elapsed:7.2f}s | {prog_pct:4.1f}% | {step.time_s:7.3f} | {step.dt_s:8.5f} | "
+        f"{step.web_mm:8.2f} | {step.pc_pa:10.0f} | {step.thrust_kn:7.2f} | "
+        f"{step.burning_area_mm2:10.1f} | {step.kn:6.1f} | {status}"
     )
 
 def console_print_summary(cstate: ConsoleState, steps: list[Step], srm: Parameters_SRM) -> None:
@@ -742,7 +729,7 @@ def console_print_summary(cstate: ConsoleState, steps: list[Step], srm: Paramete
         return
     total_elapsed = time.perf_counter() - cstate.t0
     last = steps[-1]
-    pc_arr = np.array([s.pc_mpa for s in steps])
+    pc_arr = np.array([s.pc_pa for s in steps])
     f_arr = np.array([s.thrust_kn for s in steps])
     burn_t = max(last.burn_time_s, 1e-9)
 
@@ -750,23 +737,23 @@ def console_print_summary(cstate: ConsoleState, steps: list[Step], srm: Paramete
     m_consumed = max(m_init - last.m_prop_kg, 1e-9)
     isp_s = last.total_impulse_ns / (m_consumed * 9.80665)
     f_avg_kn = (last.total_impulse_ns * 1e-3) / burn_t
-    pc_avg_mpa = float(np.trapz(pc_arr, [s.time_s for s in steps]) / burn_t)
+    pc_avg_pa = float(np.trapz(pc_arr, [s.time_s for s in steps]) / burn_t)
 
-    dt_final_mm = 2.0 * last.r_throat_mm
-    dt_delta_mm = dt_final_mm - srm.throat_diam_mm
+    rt_final_mm = last.r_throat_mm
+    rt_delta_mm = rt_final_mm - srm.throat_radius_mm
 
-    print("-" * 105)
+    print("-" * 112)
     print(
         f"[SUMMARY] Completed {len(steps)} steps in {total_elapsed:.2f} s | "
         f"Burn Time: {burn_t:.3f} s | Propellant Burned: {m_consumed:.2f} kg"
     )
     print(
-        f"          Pc max/avg: {np.max(pc_arr):.2f} / {pc_avg_mpa:.2f} MPa | "
+        f"          Pc max/avg: {np.max(pc_arr):.0f} / {pc_avg_pa:.0f} Pa | "
         f"Thrust max/avg: {np.max(f_arr):.2f} / {f_avg_kn:.2f} kN"
     )
     print(
-        f"          Total Impulse: {last.total_impulse_ns * 1e-3:.2f} kN·s | "
-        f"Delivered Isp: {isp_s:.1f} s | Final Throat D: {dt_final_mm:.2f} mm (+{dt_delta_mm:.2f} mm)"
+        f"          Total Impulse: {last.total_impulse_ns:.1f} N·s | "
+        f"Delivered Isp: {isp_s:.1f} s | Final Throat R: {rt_final_mm:.2f} mm (+{rt_delta_mm:.2f} mm)"
     )
 
 # --- PyVista Visualization ---
@@ -894,7 +881,7 @@ def ui_show_results(steps: list[Step]) -> None:
         return
 
     times = np.array([s.time_s for s in steps])
-    pc_mpa = np.array([s.pc_mpa for s in steps])
+    pc_mpa = np.array([s.pc_pa * 1e-6 for s in steps])
     thrust_kn = np.array([s.thrust_kn for s in steps])
     at_cm2 = np.array([s.throat_area_mm2 / 100.0 for s in steps])
     m_prop = np.array([s.m_prop_kg for s in steps])
@@ -944,13 +931,14 @@ def ui_show_results(steps: list[Step]) -> None:
         plotter.subplot(0, 0)
         ui_update_actors(s, state, burn_actor, fixed_actor)
 
+        pc_mpa_val = s.pc_pa * 1e-6
         at_val = s.throat_area_mm2 / 100.0
         plotter.add_text(
-            f"t = {s.time_s:.2f} s | Web = {s.web_mm:.1f} mm | Pc = {s.pc_mpa:.2f} MPa | "
+            f"t = {s.time_s:.2f} s | Web = {s.web_mm:.1f} mm | Pc = {pc_mpa_val:.2f} MPa | "
             f"F = {s.thrust_kn:.2f} kN | Kn = {s.kn:.0f} | At = {at_val:.2f} cm² | m_prop = {s.m_prop_kg:.2f} kg",
             name="hud", position="upper_left", font_size=10, color="black",
         )
-        update_dual_chart(c1, s.time_s, s.pc_mpa, s.thrust_kn)
+        update_dual_chart(c1, s.time_s, pc_mpa_val, s.thrust_kn)
         update_dual_chart(c2, s.time_s, at_val, s.kn)
         update_dual_chart(c3, s.web_mm, s.burning_area_mm2 / 100.0, s.m_prop_kg)
         slider.GetRepresentation().SetValue(state["idx"])
