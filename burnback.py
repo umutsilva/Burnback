@@ -3,6 +3,8 @@
 # keep the units consistent throughout the simulation.
 # use lambdas if they are necessary.
 # use a single empty line to separate functions and classes.
+# UPCOMING CHANGES
+# in 2D graphs, add a line for F_avg. i want to see it on the same graph as force and pressure. maybe you can use the event marker for this purpose?
 
 import time
 from collections.abc import Callable
@@ -94,14 +96,13 @@ class Geo_XY_Finocyl:
 # --- Fidelity & Execution Settings ---
 @dataclass(frozen=True)
 class ParaSolver:
-    n_voxels: int = 1_600_000
-    axial_stretch: float = 1.0
+    n_voxels: int = 2_000_000
+    axial_stretch: float = 2.0
+    dt_min: float = 0.005
     dt_max: float = 0.30
-    dw_max_mm: float = 2.0
+    dw_max_mm: float = 1.5
     t_end: float = 4.0
-    dt_ignition_s: float = 0.005
     ignition_pc_fraction: float = 0.90
-    blowdown_dt_factor: float = 0.25
     blowdown_pc_ratio: float = 1.02
     thrust_cutoff_kn: float = 1e-3
     min_free_vol_m3: float = 1e-6
@@ -119,6 +120,8 @@ class ParaFid:
     solver: ParaSolver = ParaSolver()
     physics: ParaPhysics = ParaPhysics()
     # Geometric & SDF numerical tolerances
+    sdf_2d_oversample: int = 4
+    sdf_2d_min_pts: int = 100
     inhibitor_eps_mm: float = 0.25
     envelope_offset_mm: float = 1e-3
     empty_geom_dist_mm: float = 1e6
@@ -158,8 +161,6 @@ class Step:
     burning_area_mm2: float = 0.0
     fixed_area_mm2: float = 0.0
     vol_mm3: float = 0.0
-    dab_dw_mm: float = 0.0
-    dvol_dw_mm2: float = 0.0
     kn: float = 0.0
     rb_mm_s: float = 0.0
     rt_dot_mm_s: float = 0.0
@@ -184,10 +185,10 @@ class EventMarkers:
     web_events: tuple = ()
 
 # --- Physics & Math Helpers ---
-def prop_burn_rate_m_s(cfg: MotorConfig, pc_pa: float) -> float:
+def burn_rate_m_s(cfg: MotorConfig, pc_pa: float) -> float:
     return cfg.pro.burn_a * (pc_pa ** cfg.pro.burn_n) if pc_pa >= cfg.mot.p_amb_pa else 0.0
 
-def srm_nozzle_mdot_kg_s(cfg: MotorConfig, pc_pa: float, at_m2: float) -> float:
+def mdot_kg_s(cfg: MotorConfig, pc_pa: float, at_m2: float) -> float:
     if pc_pa <= cfg.mot.p_amb_pa or at_m2 <= 0.0:
         return 0.0
     g = cfg.pro.gamma
@@ -199,7 +200,7 @@ def srm_nozzle_mdot_kg_s(cfg: MotorConfig, pc_pa: float, at_m2: float) -> float:
     term = (2.0 * g / ((g - 1.0) * rt)) * ((pr ** (2.0 / g)) - (pr ** ((g + 1.0) / g)))
     return pc_pa * at_m2 * np.sqrt(max(0.0, term))
 
-def srm_erosion_rate_mm_s(cfg: MotorConfig, pc_pa: float) -> float:
+def throat_erosion_rate_mm_s(cfg: MotorConfig, pc_pa: float) -> float:
     if (not cfg.fid.physics.enable_throat_erosion) or cfg.mot.throat_erosion_ref_mm_s <= 0.0 or pc_pa <= cfg.mot.p_amb_pa:
         return 0.0
     p_ref = max(cfg.mot.throat_erosion_p_ref_pa, 1.0)
@@ -288,8 +289,12 @@ def build_state_grid(cfg: MotorConfig) -> State_Grid:
     rad = np.hypot(X, Y)
     theta = np.arctan2(Y, X)
 
-    z_1d = np.linspace(z[0], z[-1], max(Z.shape[2] * 4, 600))
-    r_1d = np.linspace(0.0, np.max(rad), max(int(np.max(rad) / 0.25), 400))
+    r_corner = np.max(rad)
+    nz_2d = max(cfg.fid.sdf_2d_min_pts, round((z[-1] - z[0]) / (dz / cfg.fid.sdf_2d_oversample)) + 1)
+    nr_2d = max(cfg.fid.sdf_2d_min_pts, round(r_corner / (min(dx, dy) / cfg.fid.sdf_2d_oversample)) + 1)
+    z_1d = np.linspace(z[0], z[-1], nz_2d)
+    r_1d = np.linspace(0.0, r_corner, nr_2d)
+
     Zg, Rg = np.meshgrid(z_1d, r_1d, indexing="ij")
     pts_2d = shapely.points(Zg.ravel(), Rg.ravel())
 
@@ -337,14 +342,16 @@ def build_state_grid(cfg: MotorConfig) -> State_Grid:
 def extract_surface(
     cfg: MotorConfig,
     grid: State_Grid,
-    web_mm: float,
+    step: Step,
+    prev_extinguished: bool = False,
     build_meshes: bool = True,
-) -> dict | None:
-    """Extract burning area (mm^2), fixed area (mm^2), volume (mm^3), and optional PyVista meshes."""
-    phi = np.minimum(grid.phi_envelope, grid.phi_burn_initial - web_mm)
+) -> None:
+    """Populate geometry, surface areas, solid volume, meshes, and extinguished flag directly on step."""
+    phi = np.minimum(grid.phi_envelope, grid.phi_burn_initial - step.web_mm)
     web_rem_mm = np.max(phi)
     if np.min(phi) >= 0.0 or web_rem_mm <= 0.0:
-        return None
+        step.flag_extinguished = True
+        return
 
     verts, faces, _, _ = marching_cubes(phi, level=0.0, spacing=grid.spacing)
     verts += grid.origin
@@ -352,7 +359,7 @@ def extract_surface(
     # Classify at vertices first, then take majority per triangle for cleaner surface boundaries
     vert_coords = ((verts - grid.origin) / np.asarray(grid.spacing)).T
     v_env = map_coordinates(grid.phi_envelope, vert_coords, order=1, mode="nearest")
-    v_burn = map_coordinates(grid.phi_burn_initial, vert_coords, order=1, mode="nearest") - web_mm
+    v_burn = map_coordinates(grid.phi_burn_initial, vert_coords, order=1, mode="nearest") - step.web_mm
     v_dfix = map_coordinates(grid.d_fixed, vert_coords, order=1, mode="nearest")
 
     h_min, h_max = min(grid.spacing), max(grid.spacing)
@@ -393,30 +400,23 @@ def extract_surface(
         c01 = c001[boundary_mask][:, None] * (1.0 - sx) + c101[boundary_mask][:, None] * sx
         c11 = c011[boundary_mask][:, None] * (1.0 - sx) + c111[boundary_mask][:, None] * sx
         phi_sub = (c00 * (1.0 - sy) + c10 * sy) * (1.0 - sz) + (c01 * (1.0 - sy) + c11 * sy) * sz
-        vol_mm3 = (interior_count + np.sum(phi_sub > 0.0) / (n_sub ** 3)) * dv
+        step.vol_mm3 = (interior_count + np.sum(phi_sub > 0.0) / (n_sub ** 3)) * dv
     else:
-        vol_mm3 = interior_count * dv
+        step.vol_mm3 = interior_count * dv
 
-    result = {
-        "burning_area_mm2": np.sum(tri_areas * burning_mask),
-        "fixed_area_mm2": np.sum(tri_areas * fixed_mask),
-        "web_rem_mm": web_rem_mm,
-        "vol_mm3": vol_mm3,
-    }
+    raw_burn_area = np.sum(tri_areas * burning_mask)
+    step.fixed_area_mm2 = np.sum(tri_areas * fixed_mask)
+    step.web_rem_mm = web_rem_mm
+    step.flag_extinguished = prev_extinguished or (raw_burn_area <= 0.0)
+    step.burning_area_mm2 = 0.0 if step.flag_extinguished else raw_burn_area
+
     if build_meshes:
         burn_faces = faces[burning_mask]
         fixed_faces = faces[fixed_mask]
-        result["burn_mesh"] = (
-            pv.PolyData(verts, np.column_stack((np.full(len(burn_faces), 3), burn_faces)).ravel())
-            if len(burn_faces) > 0
-            else None
-        )
-        result["fixed_mesh"] = (
-            pv.PolyData(verts, np.column_stack((np.full(len(fixed_faces), 3), fixed_faces)).ravel())
-            if len(fixed_faces) > 0
-            else None
-        )
-    return result
+        if (not step.flag_extinguished) and len(burn_faces) > 0:
+            step.burn_mesh = pv.PolyData(verts, np.column_stack((np.full(len(burn_faces), 3), burn_faces)).ravel())
+        if len(fixed_faces) > 0:
+            step.fixed_mesh = pv.PolyData(verts, np.column_stack((np.full(len(fixed_faces), 3), fixed_faces)).ravel())
 
 # --- 0D Ballistics & Time Integration ---
 def integrate_chamber_pressure(
@@ -449,9 +449,9 @@ def integrate_chamber_pressure(
         at = at_0_m2 + alpha * (at_1_m2 - at_0_m2)
         v_free = max(v_free_0_m3 + alpha * (v_free_1_m3 - v_free_0_m3), cfg.fid.solver.min_free_vol_m3)
 
-        rb = prop_burn_rate_m_s(cfg, p_eff) if ab > 0.0 else 0.0
+        rb = burn_rate_m_s(cfg, p_eff) if ab > 0.0 else 0.0
         mdot_gen = cfg.pro.rho_p * ab * rb
-        mdot_noz = srm_nozzle_mdot_kg_s(cfg, p_eff, at)
+        mdot_noz = mdot_kg_s(cfg, p_eff, at)
         return (rt / v_free) * (mdot_gen - mdot_noz - (p_eff / rt) * dv_dt)
 
     p = pc_pa_0
@@ -464,184 +464,85 @@ def integrate_chamber_pressure(
         p = max(cfg.mot.p_amb_pa, p + (h / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4))
     return p
 
-def coupled_pressure_erosion_step(
-    cfg: MotorConfig,
-    prev: Step,
-    dt: float,
-    ab_1_m2: float,
-    v_free_1_m3: float,
-    is_burning_1: bool,
-) -> tuple[float, float, float]:
-    """Predictor-corrector update for chamber pressure and throat radius over dt."""
-    ab_0_m2 = prev.burning_area_mm2 * 1e-6
-    v_free_0_m3 = max(cfg.mot.chamber_vol_m3 - prev.vol_mm3 * 1e-9, cfg.fid.solver.min_free_vol_m3)
-    at_0_m2 = prev.throat_area_mm2 * 1e-6
-    at_pred_m2 = np.pi * (((prev.r_throat_mm + prev.rt_dot_mm_s * dt) * 1e-3) ** 2)
-
-    pc_pred = integrate_chamber_pressure(
-        cfg, prev.pc_pa, dt, ab_0_m2, ab_1_m2, v_free_0_m3, v_free_1_m3, at_0_m2, at_pred_m2,
-    )
-    rt_dot_pred = srm_erosion_rate_mm_s(cfg, pc_pred) if is_burning_1 else 0.0
-    r_new = prev.r_throat_mm + 0.5 * (prev.rt_dot_mm_s + rt_dot_pred) * dt
-    at_new_m2 = np.pi * ((r_new * 1e-3) ** 2)
-    pc_new = integrate_chamber_pressure(
-        cfg, prev.pc_pa, dt, ab_0_m2, ab_1_m2, v_free_0_m3, v_free_1_m3, at_0_m2, at_new_m2,
-    )
-    return pc_new, pc_pred, r_new
-
-def calculate_next_step(cfg: MotorConfig, grid: State_Grid, prev: Step | None, m_prop_0_kg: float = 0.0) -> Step | None:
-    """Create a zero-initialized Step, populate initial or next state sequentially, and return it."""
+def calculate_next_step(cfg: MotorConfig, grid: State_Grid, prev: Step, m_prop_0_kg: float = 0.0) -> Step:
+    """Create a zero-initialized Step, advance state explicitly in chronological order, and return it."""
     step = Step()
+    t_rem = cfg.fid.solver.t_end - prev.time_s
 
-    # Cycle 0: Initial conditions at t = 0
-    if prev is None:
-        step.time_s = 0.0
-        step.dt_s = 0.0
-        step.web_mm = 0.0
-        step.r_throat_mm = cfg.mot.throat_radius_mm
-        geom = extract_surface(cfg, grid, 0.0, build_meshes=True)
-
-        if cfg.fid.physics.use_unsteady_pc_ode or geom is None:
-            step.pc_pa = cfg.mot.p_amb_pa
-        else:
-            at_0_mm2 = np.pi * (step.r_throat_mm ** 2)
-            step.pc_pa = estimate_eq_pressure_pa(cfg, geom["burning_area_mm2"] / at_0_mm2)
-
-    # Cycle k > 0: Advance from previous step
+    # 1. Step size dt selection
+    if prev.throat_area_mm2 == 0.0:
+        dt = 0.0
+    elif prev.flag_extinguished:
+        dt = min(cfg.fid.solver.dt_min, t_rem)
     else:
-        t_rem = cfg.fid.solver.t_end - prev.time_s
-
-        # Branch 1: Post-burnout or flameout blowdown
-        if prev.flag_extinguished:
-            step.dt_s = min(cfg.fid.solver.dt_max * cfg.fid.solver.blowdown_dt_factor, t_rem)
-            if step.dt_s <= cfg.fid.solver.time_eps_s:
-                return None
-
-            step.time_s = prev.time_s + step.dt_s
-            step.web_mm = prev.web_mm
-            step.r_throat_mm = prev.r_throat_mm
-
-            v_free_blowdown = max(cfg.mot.chamber_vol_m3 - prev.vol_mm3 * 1e-9, cfg.fid.solver.min_free_vol_m3)
-            at_m2 = prev.throat_area_mm2 * 1e-6
-            step.pc_pa = integrate_chamber_pressure(
-                cfg, prev.pc_pa, step.dt_s, 0.0, 0.0, v_free_blowdown, v_free_blowdown, at_m2, at_m2,
-            )
-            geom = {
-                "vol_mm3": prev.vol_mm3,
-                "burning_area_mm2": 0.0,
-                "fixed_area_mm2": prev.fixed_area_mm2,
-                "web_rem_mm": prev.web_rem_mm,
-                "burn_mesh": None,
-                "fixed_mesh": prev.fixed_mesh,
-            }
-
-        # Active burning step sizing
+        pc_eq = estimate_eq_pressure_pa(cfg, prev.kn)
+        rb_bound = max(prev.rb_mm_s, burn_rate_m_s(cfg, pc_eq) * 1e3)
+        if prev.pc_pa < cfg.fid.solver.ignition_pc_fraction * pc_eq or rb_bound <= 0.0:
+            dt = cfg.fid.solver.dt_min
         else:
-            pc_eq = estimate_eq_pressure_pa(cfg, prev.kn)
-            rb_bound = max(prev.rb_mm_s, prop_burn_rate_m_s(cfg, pc_eq) * 1e3)
-            dt_ign = (
-                cfg.fid.solver.dt_ignition_s
-                if prev.pc_pa < cfg.fid.solver.ignition_pc_fraction * pc_eq
-                else cfg.fid.solver.dt_max
-            )
-            dt_web = (cfg.fid.solver.dw_max_mm / rb_bound) if rb_bound > 0.0 else dt_ign
-            dt = min(cfg.fid.solver.dt_max, dt_ign, dt_web, t_rem)
-            if dt <= cfg.fid.solver.time_eps_s:
-                return None
+            dt = np.clip(cfg.fid.solver.dw_max_mm / rb_bound, cfg.fid.solver.dt_min, cfg.fid.solver.dt_max)
 
-            # Branch 2: Exact burnout hitting inside this step
-            if prev.web_rem_mm <= prev.rb_mm_s * dt:
-                step.dt_s = prev.web_rem_mm / prev.rb_mm_s
-                step.time_s = prev.time_s + step.dt_s
-                step.web_mm = prev.web_mm + prev.web_rem_mm
-                step.pc_pa, _, step.r_throat_mm = coupled_pressure_erosion_step(
-                    cfg, prev, step.dt_s, 0.0, cfg.mot.chamber_vol_m3, True,
-                )
-                geom = None
+        if prev.rb_mm_s > 0.0 and prev.web_rem_mm <= prev.rb_mm_s * dt:
+            dt = prev.web_rem_mm / prev.rb_mm_s
+        dt = min(dt, t_rem)
 
-            # Branch 3: Standard coupled burnback step
-            else:
-                step.dt_s = dt
-                step.time_s = prev.time_s + dt
+    step.dt_s = dt
+    step.time_s = prev.time_s + dt
 
-                dw_pred = prev.rb_mm_s * dt
-                ab_pred_mm2 = max(0.0, prev.burning_area_mm2 + prev.dab_dw_mm * dw_pred)
-                vol_pred_mm3 = max(0.0, prev.vol_mm3 + prev.dvol_dw_mm2 * dw_pred)
-
-                ab_pred_m2 = ab_pred_mm2 * 1e-6
-                v_pred_m3 = max(cfg.mot.chamber_vol_m3 - vol_pred_mm3 * 1e-9, cfg.fid.solver.min_free_vol_m3)
-                burning_pred = ab_pred_m2 > 0.0
-
-                step.pc_pa, pc_pred, step.r_throat_mm = coupled_pressure_erosion_step(
-                    cfg, prev, dt, ab_pred_m2, v_pred_m3, burning_pred,
-                )
-                rb_pred = (prop_burn_rate_m_s(cfg, pc_pred) * 1e3) if burning_pred else 0.0
-                step.web_mm = prev.web_mm + 0.5 * (prev.rb_mm_s + rb_pred) * dt
-                geom = extract_surface(cfg, grid, step.web_mm, build_meshes=True)
-
-    # Sequential population of geometry, ballistics, flags, and running aggregates
-    prev_extinguished = prev.flag_extinguished if prev is not None else False
-    if geom is None:
+    # 2. Web advance & 3D geometry extraction
+    if prev.flag_extinguished:
         step.flag_extinguished = True
-        step.vol_mm3 = 0.0
-        step.burning_area_mm2 = 0.0
-        step.fixed_area_mm2 = 0.0
-        step.web_rem_mm = 0.0
-        step.burn_mesh = None
-        step.fixed_mesh = None
+        step.web_mm = prev.web_mm
+        step.vol_mm3 = prev.vol_mm3
+        step.fixed_area_mm2 = prev.fixed_area_mm2
+        step.web_rem_mm = prev.web_rem_mm
+        step.fixed_mesh = prev.fixed_mesh
+    elif prev.throat_area_mm2 > 0.0 and prev.rb_mm_s > 0.0 and prev.web_rem_mm <= prev.rb_mm_s * dt + 1e-12:
+        step.flag_extinguished = True
+        step.web_mm = prev.web_mm + prev.web_rem_mm
     else:
-        step.vol_mm3 = geom["vol_mm3"]
-        step.fixed_area_mm2 = geom["fixed_area_mm2"]
-        step.web_rem_mm = geom["web_rem_mm"]
-        step.flag_extinguished = prev_extinguished or (geom["burning_area_mm2"] <= 0.0)
-        step.burning_area_mm2 = 0.0 if step.flag_extinguished else geom["burning_area_mm2"]
-        step.burn_mesh = None if step.flag_extinguished else geom["burn_mesh"]
-        step.fixed_mesh = geom["fixed_mesh"]
+        step.web_mm = prev.web_mm + prev.rb_mm_s * dt
+        extract_surface(cfg, grid, step, prev_extinguished=False, build_meshes=True)
 
+    # 3. Throat erosion & chamber pressure integration
+    step.r_throat_mm = prev.r_throat_mm + prev.rt_dot_mm_s * dt
     step.throat_area_mm2 = np.pi * (step.r_throat_mm ** 2)
     step.kn = (step.burning_area_mm2 / step.throat_area_mm2) if step.throat_area_mm2 > 0.0 else 0.0
-    step.flag_thrust_ended = step.flag_extinguished and (step.pc_pa <= cfg.mot.p_amb_pa * cfg.fid.solver.blowdown_pc_ratio)
 
-    at_m2 = step.throat_area_mm2 * 1e-6
-    step.thrust_kn = ((cfg.mot.cf * step.pc_pa * at_m2) * 1e-3) if step.pc_pa > cfg.mot.p_amb_pa else 0.0
-    step.rb_mm_s = (prop_burn_rate_m_s(cfg, step.pc_pa) * 1e3) if not step.flag_extinguished else 0.0
-    step.rt_dot_mm_s = srm_erosion_rate_mm_s(cfg, step.pc_pa) if not step.flag_extinguished else 0.0
-    step.mdot_kg_s = srm_nozzle_mdot_kg_s(cfg, step.pc_pa, at_m2)
+    ab_0_m2 = prev.burning_area_mm2 * 1e-6
+    ab_1_m2 = step.burning_area_mm2 * 1e-6
+    v_free_0_m3 = max(cfg.mot.chamber_vol_m3 - prev.vol_mm3 * 1e-9, cfg.fid.solver.min_free_vol_m3)
+    v_free_1_m3 = max(cfg.mot.chamber_vol_m3 - step.vol_mm3 * 1e-9, cfg.fid.solver.min_free_vol_m3)
+    at_0_m2 = (prev.throat_area_mm2 if prev.throat_area_mm2 > 0.0 else step.throat_area_mm2) * 1e-6
+    at_1_m2 = step.throat_area_mm2 * 1e-6
+    step.pc_pa = integrate_chamber_pressure(
+        cfg, prev.pc_pa, dt, ab_0_m2, ab_1_m2, v_free_0_m3, v_free_1_m3, at_0_m2, at_1_m2,
+    )
+
+    # 4. Instantaneous rates, mass & running aggregates
+    step.thrust_kn = ((cfg.mot.cf * step.pc_pa * at_1_m2) * 1e-3) if step.pc_pa > cfg.mot.p_amb_pa else 0.0
+    step.rb_mm_s = (burn_rate_m_s(cfg, step.pc_pa) * 1e3) if not step.flag_extinguished else 0.0
+    step.rt_dot_mm_s = throat_erosion_rate_mm_s(cfg, step.pc_pa) if not step.flag_extinguished else 0.0
+    step.mdot_kg_s = mdot_kg_s(cfg, step.pc_pa, at_1_m2)
     step.m_prop_kg = cfg.pro.rho_p * (step.vol_mm3 * 1e-9)
 
-    if prev is None:
-        step.dab_dw_mm = 0.0
-        step.dvol_dw_mm2 = 0.0
-        step.total_impulse_ns = 0.0
-        step.burn_time_s = step.time_s if step.thrust_kn > cfg.fid.solver.thrust_cutoff_kn else 0.0
-        step.pc_max_pa = step.pc_pa
-        step.pc_impulse_pas = 0.0
-        step.pc_avg_pa = step.pc_pa
-        step.thrust_max_kn = step.thrust_kn
-        step.thrust_avg_kn = step.thrust_kn
-        step.isp_s = 0.0
-    else:
-        dw = step.web_mm - prev.web_mm
-        if dw > 1e-9 and (not step.flag_extinguished):
-            step.dab_dw_mm = (step.burning_area_mm2 - prev.burning_area_mm2) / dw
-            step.dvol_dw_mm2 = (step.vol_mm3 - prev.vol_mm3) / dw
-        else:
-            step.dab_dw_mm = 0.0
-            step.dvol_dw_mm2 = 0.0
+    step.total_impulse_ns = prev.total_impulse_ns + 0.5 * (prev.thrust_kn + step.thrust_kn) * 1e3 * dt
+    is_thrusting = (step.thrust_kn > cfg.fid.solver.thrust_cutoff_kn) or (prev.thrust_kn > cfg.fid.solver.thrust_cutoff_kn)
+    step.burn_time_s = step.time_s if is_thrusting else prev.burn_time_s
 
-        dt_actual = step.time_s - prev.time_s
-        step.total_impulse_ns = prev.total_impulse_ns + 0.5 * (prev.thrust_kn + step.thrust_kn) * 1e3 * dt_actual
-        is_thrusting = (step.thrust_kn > cfg.fid.solver.thrust_cutoff_kn) or (prev.thrust_kn > cfg.fid.solver.thrust_cutoff_kn)
-        step.burn_time_s = step.time_s if is_thrusting else prev.burn_time_s
+    step.pc_max_pa = max(prev.pc_max_pa, step.pc_pa)
+    step.pc_impulse_pas = prev.pc_impulse_pas + 0.5 * (prev.pc_pa + step.pc_pa) * dt
+    step.pc_avg_pa = (step.pc_impulse_pas / step.burn_time_s) if step.burn_time_s > 0.0 else step.pc_pa
+    step.thrust_max_kn = max(prev.thrust_max_kn, step.thrust_kn)
+    step.thrust_avg_kn = ((step.total_impulse_ns * 1e-3) / step.burn_time_s) if step.burn_time_s > 0.0 else step.thrust_kn
 
-        step.pc_max_pa = max(prev.pc_max_pa, step.pc_pa)
-        step.pc_impulse_pas = prev.pc_impulse_pas + 0.5 * (prev.pc_pa + step.pc_pa) * dt_actual
-        step.pc_avg_pa = (step.pc_impulse_pas / step.burn_time_s) if step.burn_time_s > 0.0 else step.pc_pa
-        step.thrust_max_kn = max(prev.thrust_max_kn, step.thrust_kn)
-        step.thrust_avg_kn = ((step.total_impulse_ns * 1e-3) / step.burn_time_s) if step.burn_time_s > 0.0 else step.thrust_kn
+    m_consumed_kg = (m_prop_0_kg - step.m_prop_kg) if m_prop_0_kg > 0.0 else 0.0
+    step.isp_s = (step.total_impulse_ns / (m_consumed_kg * 9.80665)) if m_consumed_kg > 1e-9 else 0.0
 
-        m_consumed_kg = m_prop_0_kg - step.m_prop_kg
-        step.isp_s = (step.total_impulse_ns / (m_consumed_kg * 9.80665)) if m_consumed_kg > 1e-9 else 0.0
+    # 5. End-of-simulation flag
+    time_ended = step.time_s >= cfg.fid.solver.t_end - cfg.fid.solver.time_eps_s
+    blowdown_ended = step.flag_extinguished and (step.pc_pa <= cfg.mot.p_amb_pa * cfg.fid.solver.blowdown_pc_ratio)
+    step.flag_thrust_ended = time_ended or blowdown_ended
 
     return step
 
@@ -652,22 +553,22 @@ def solve_burnback(
     on_step: Callable[[list[Step], float], None] | None = None,
 ) -> list[Step]:
     """Step through time t = 0..t_end coupling 3D burnback, unsteady Pc, and Pc-coupled throat erosion."""
-    step = calculate_next_step(cfg, grid, None)
-    assert step is not None
-    m_prop_0_kg = step.m_prop_kg
-    steps = [step]
-
-    while not (step.flag_thrust_ended or np.isclose(step.time_s, cfg.fid.solver.t_end, atol=cfg.fid.solver.time_eps_s)):
-        next_step = calculate_next_step(cfg, grid, step, m_prop_0_kg)
-        if next_step is None:
-            break
-        if on_step is not None:
-            on_step(steps, t0)
-        step = next_step
-        steps.append(step)
-
+    seed = Step(
+        r_throat_mm=cfg.mot.throat_radius_mm,
+        pc_pa=cfg.mot.p_amb_pa,
+        pc_max_pa=cfg.mot.p_amb_pa,
+        pc_avg_pa=cfg.mot.p_amb_pa,
+    )
+    steps = [calculate_next_step(cfg, grid, seed)]
     if on_step is not None:
         on_step(steps, t0)
+
+    while not steps[-1].flag_thrust_ended:
+        step = calculate_next_step(cfg, grid, steps[-1], steps[0].m_prop_kg)
+        steps.append(step)
+        if on_step is not None:
+            on_step(steps, t0)
+
     return steps
 
 # --- Console Reporting & Event Markers ---
