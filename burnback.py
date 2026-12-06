@@ -1,5 +1,5 @@
 # DON't DELETE THESE COMMENTS!!!
-# don't float cast unless it is absolutely necessary.
+# don't float cast unless its absolutely necessary.
 # keep the units consistent throughout the simulation.
 # use lambdas if they are necessary.
 # use a single empty line to separate functions and classes.
@@ -17,10 +17,10 @@ from scipy.ndimage import map_coordinates
 from shapely.geometry import Point, Polygon
 from skimage.measure import marching_cubes
 
-Point2D     = tuple[float, float]
-Poly2D      = tuple[Point2D, ...]
+Point2D = tuple[float, float]
+Poly2D = tuple[Point2D, ...]
 MultiPoly2D = tuple[Poly2D, ...]
-Circle2D    = tuple[float, float, float]
+Circle2D = tuple[float, float, float]
 
 # --- Physical Motor Design ---
 @dataclass(frozen=True)
@@ -94,8 +94,8 @@ class Geo_XY_Finocyl:
 # --- Fidelity & Execution Settings ---
 @dataclass(frozen=True)
 class ParaSolver:
-    n_voxels: int = 1e6
-    axial_stretch: float = 2.0
+    n_voxels: int = 1_600_000
+    axial_stretch: float = 1.0
     dt_max: float = 0.30
     dw_max_mm: float = 2.0
     t_end: float = 4.0
@@ -150,6 +150,9 @@ class Step:
     web_mm: float = 0.0
     web_rem_mm: float = 0.0
     pc_pa: float = 0.0
+    pc_max_pa: float = 0.0
+    pc_impulse_pas: float = 0.0
+    pc_avg_pa: float = 0.0
     r_throat_mm: float = 0.0
     throat_area_mm2: float = 0.0
     burning_area_mm2: float = 0.0
@@ -161,14 +164,24 @@ class Step:
     rb_mm_s: float = 0.0
     rt_dot_mm_s: float = 0.0
     thrust_kn: float = 0.0
+    thrust_max_kn: float = 0.0
+    thrust_avg_kn: float = 0.0
     mdot_kg_s: float = 0.0
     m_prop_kg: float = 0.0
     total_impulse_ns: float = 0.0
+    isp_s: float = 0.0
     burn_time_s: float = 0.0
     flag_extinguished: bool = False
     flag_thrust_ended: bool = False
     burn_mesh: pv.PolyData | None = None
     fixed_mesh: pv.PolyData | None = None
+
+@dataclass
+class EventMarkers:
+    time_events: tuple = ()
+    c1_points: tuple = ()
+    c2_points: tuple = ()
+    web_events: tuple = ()
 
 # --- Physics & Math Helpers ---
 def prop_burn_rate_m_s(cfg: MotorConfig, pc_pa: float) -> float:
@@ -451,8 +464,122 @@ def integrate_chamber_pressure(
         p = max(cfg.mot.p_amb_pa, p + (h / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4))
     return p
 
-def finalize_step(cfg: MotorConfig, step: Step, prev: Step | None, geom: dict | None) -> Step:
-    """Populate geometry, ballistic rates, flags, and cumulative metrics on a Step."""
+def coupled_pressure_erosion_step(
+    cfg: MotorConfig,
+    prev: Step,
+    dt: float,
+    ab_1_m2: float,
+    v_free_1_m3: float,
+    is_burning_1: bool,
+) -> tuple[float, float, float]:
+    """Predictor-corrector update for chamber pressure and throat radius over dt."""
+    ab_0_m2 = prev.burning_area_mm2 * 1e-6
+    v_free_0_m3 = max(cfg.mot.chamber_vol_m3 - prev.vol_mm3 * 1e-9, cfg.fid.solver.min_free_vol_m3)
+    at_0_m2 = prev.throat_area_mm2 * 1e-6
+    at_pred_m2 = np.pi * (((prev.r_throat_mm + prev.rt_dot_mm_s * dt) * 1e-3) ** 2)
+
+    pc_pred = integrate_chamber_pressure(
+        cfg, prev.pc_pa, dt, ab_0_m2, ab_1_m2, v_free_0_m3, v_free_1_m3, at_0_m2, at_pred_m2,
+    )
+    rt_dot_pred = srm_erosion_rate_mm_s(cfg, pc_pred) if is_burning_1 else 0.0
+    r_new = prev.r_throat_mm + 0.5 * (prev.rt_dot_mm_s + rt_dot_pred) * dt
+    at_new_m2 = np.pi * ((r_new * 1e-3) ** 2)
+    pc_new = integrate_chamber_pressure(
+        cfg, prev.pc_pa, dt, ab_0_m2, ab_1_m2, v_free_0_m3, v_free_1_m3, at_0_m2, at_new_m2,
+    )
+    return pc_new, pc_pred, r_new
+
+def calculate_next_step(cfg: MotorConfig, grid: State_Grid, prev: Step | None, m_prop_0_kg: float = 0.0) -> Step | None:
+    """Create a zero-initialized Step, populate initial or next state sequentially, and return it."""
+    step = Step()
+
+    # Cycle 0: Initial conditions at t = 0
+    if prev is None:
+        step.time_s = 0.0
+        step.dt_s = 0.0
+        step.web_mm = 0.0
+        step.r_throat_mm = cfg.mot.throat_radius_mm
+        geom = extract_surface(cfg, grid, 0.0, build_meshes=True)
+
+        if cfg.fid.physics.use_unsteady_pc_ode or geom is None:
+            step.pc_pa = cfg.mot.p_amb_pa
+        else:
+            at_0_mm2 = np.pi * (step.r_throat_mm ** 2)
+            step.pc_pa = estimate_eq_pressure_pa(cfg, geom["burning_area_mm2"] / at_0_mm2)
+
+    # Cycle k > 0: Advance from previous step
+    else:
+        t_rem = cfg.fid.solver.t_end - prev.time_s
+
+        # Branch 1: Post-burnout or flameout blowdown
+        if prev.flag_extinguished:
+            step.dt_s = min(cfg.fid.solver.dt_max * cfg.fid.solver.blowdown_dt_factor, t_rem)
+            if step.dt_s <= cfg.fid.solver.time_eps_s:
+                return None
+
+            step.time_s = prev.time_s + step.dt_s
+            step.web_mm = prev.web_mm
+            step.r_throat_mm = prev.r_throat_mm
+
+            v_free_blowdown = max(cfg.mot.chamber_vol_m3 - prev.vol_mm3 * 1e-9, cfg.fid.solver.min_free_vol_m3)
+            at_m2 = prev.throat_area_mm2 * 1e-6
+            step.pc_pa = integrate_chamber_pressure(
+                cfg, prev.pc_pa, step.dt_s, 0.0, 0.0, v_free_blowdown, v_free_blowdown, at_m2, at_m2,
+            )
+            geom = {
+                "vol_mm3": prev.vol_mm3,
+                "burning_area_mm2": 0.0,
+                "fixed_area_mm2": prev.fixed_area_mm2,
+                "web_rem_mm": prev.web_rem_mm,
+                "burn_mesh": None,
+                "fixed_mesh": prev.fixed_mesh,
+            }
+
+        # Active burning step sizing
+        else:
+            pc_eq = estimate_eq_pressure_pa(cfg, prev.kn)
+            rb_bound = max(prev.rb_mm_s, prop_burn_rate_m_s(cfg, pc_eq) * 1e3)
+            dt_ign = (
+                cfg.fid.solver.dt_ignition_s
+                if prev.pc_pa < cfg.fid.solver.ignition_pc_fraction * pc_eq
+                else cfg.fid.solver.dt_max
+            )
+            dt_web = (cfg.fid.solver.dw_max_mm / rb_bound) if rb_bound > 0.0 else dt_ign
+            dt = min(cfg.fid.solver.dt_max, dt_ign, dt_web, t_rem)
+            if dt <= cfg.fid.solver.time_eps_s:
+                return None
+
+            # Branch 2: Exact burnout hitting inside this step
+            if prev.web_rem_mm <= prev.rb_mm_s * dt:
+                step.dt_s = prev.web_rem_mm / prev.rb_mm_s
+                step.time_s = prev.time_s + step.dt_s
+                step.web_mm = prev.web_mm + prev.web_rem_mm
+                step.pc_pa, _, step.r_throat_mm = coupled_pressure_erosion_step(
+                    cfg, prev, step.dt_s, 0.0, cfg.mot.chamber_vol_m3, True,
+                )
+                geom = None
+
+            # Branch 3: Standard coupled burnback step
+            else:
+                step.dt_s = dt
+                step.time_s = prev.time_s + dt
+
+                dw_pred = prev.rb_mm_s * dt
+                ab_pred_mm2 = max(0.0, prev.burning_area_mm2 + prev.dab_dw_mm * dw_pred)
+                vol_pred_mm3 = max(0.0, prev.vol_mm3 + prev.dvol_dw_mm2 * dw_pred)
+
+                ab_pred_m2 = ab_pred_mm2 * 1e-6
+                v_pred_m3 = max(cfg.mot.chamber_vol_m3 - vol_pred_mm3 * 1e-9, cfg.fid.solver.min_free_vol_m3)
+                burning_pred = ab_pred_m2 > 0.0
+
+                step.pc_pa, pc_pred, step.r_throat_mm = coupled_pressure_erosion_step(
+                    cfg, prev, dt, ab_pred_m2, v_pred_m3, burning_pred,
+                )
+                rb_pred = (prop_burn_rate_m_s(cfg, pc_pred) * 1e3) if burning_pred else 0.0
+                step.web_mm = prev.web_mm + 0.5 * (prev.rb_mm_s + rb_pred) * dt
+                geom = extract_surface(cfg, grid, step.web_mm, build_meshes=True)
+
+    # Sequential population of geometry, ballistics, flags, and running aggregates
     prev_extinguished = prev.flag_extinguished if prev is not None else False
     if geom is None:
         step.flag_extinguished = True
@@ -487,6 +614,12 @@ def finalize_step(cfg: MotorConfig, step: Step, prev: Step | None, geom: dict | 
         step.dvol_dw_mm2 = 0.0
         step.total_impulse_ns = 0.0
         step.burn_time_s = step.time_s if step.thrust_kn > cfg.fid.solver.thrust_cutoff_kn else 0.0
+        step.pc_max_pa = step.pc_pa
+        step.pc_impulse_pas = 0.0
+        step.pc_avg_pa = step.pc_pa
+        step.thrust_max_kn = step.thrust_kn
+        step.thrust_avg_kn = step.thrust_kn
+        step.isp_s = 0.0
     else:
         dw = step.web_mm - prev.web_mm
         if dw > 1e-9 and (not step.flag_extinguished):
@@ -501,103 +634,16 @@ def finalize_step(cfg: MotorConfig, step: Step, prev: Step | None, geom: dict | 
         is_thrusting = (step.thrust_kn > cfg.fid.solver.thrust_cutoff_kn) or (prev.thrust_kn > cfg.fid.solver.thrust_cutoff_kn)
         step.burn_time_s = step.time_s if is_thrusting else prev.burn_time_s
 
+        step.pc_max_pa = max(prev.pc_max_pa, step.pc_pa)
+        step.pc_impulse_pas = prev.pc_impulse_pas + 0.5 * (prev.pc_pa + step.pc_pa) * dt_actual
+        step.pc_avg_pa = (step.pc_impulse_pas / step.burn_time_s) if step.burn_time_s > 0.0 else step.pc_pa
+        step.thrust_max_kn = max(prev.thrust_max_kn, step.thrust_kn)
+        step.thrust_avg_kn = ((step.total_impulse_ns * 1e-3) / step.burn_time_s) if step.burn_time_s > 0.0 else step.thrust_kn
+
+        m_consumed_kg = m_prop_0_kg - step.m_prop_kg
+        step.isp_s = (step.total_impulse_ns / (m_consumed_kg * 9.80665)) if m_consumed_kg > 1e-9 else 0.0
+
     return step
-
-def coupled_pressure_erosion_step(
-    cfg: MotorConfig,
-    prev: Step,
-    dt: float,
-    ab_1_m2: float,
-    v_free_1_m3: float,
-    is_burning_1: bool,
-) -> tuple[float, float, float]:
-    """Predictor-corrector update for chamber pressure and throat radius over dt."""
-    ab_0_m2 = prev.burning_area_mm2 * 1e-6
-    v_free_0_m3 = max(cfg.mot.chamber_vol_m3 - prev.vol_mm3 * 1e-9, cfg.fid.solver.min_free_vol_m3)
-    at_0_m2 = prev.throat_area_mm2 * 1e-6
-    at_pred_m2 = np.pi * (((prev.r_throat_mm + prev.rt_dot_mm_s * dt) * 1e-3) ** 2)
-
-    pc_pred = integrate_chamber_pressure(
-        cfg, prev.pc_pa, dt, ab_0_m2, ab_1_m2, v_free_0_m3, v_free_1_m3, at_0_m2, at_pred_m2,
-    )
-    rt_dot_pred = srm_erosion_rate_mm_s(cfg, pc_pred) if is_burning_1 else 0.0
-    r_new = prev.r_throat_mm + 0.5 * (prev.rt_dot_mm_s + rt_dot_pred) * dt
-    at_new_m2 = np.pi * ((r_new * 1e-3) ** 2)
-    pc_new = integrate_chamber_pressure(
-        cfg, prev.pc_pa, dt, ab_0_m2, ab_1_m2, v_free_0_m3, v_free_1_m3, at_0_m2, at_new_m2,
-    )
-    return pc_new, pc_pred, r_new
-
-def calculate_next_step(cfg: MotorConfig, grid: State_Grid, prev: Step) -> Step | None:
-    """Advance simulation by one time step from prev, returning a newly finalized Step."""
-    t_rem = cfg.fid.solver.t_end - prev.time_s
-    curr = Step()
-
-    # Branch 1: Post-burnout or flameout blowdown
-    if prev.flag_extinguished:
-        curr.dt_s = min(cfg.fid.solver.dt_max * cfg.fid.solver.blowdown_dt_factor, t_rem)
-        if curr.dt_s <= cfg.fid.solver.time_eps_s:
-            return None
-
-        curr.time_s = prev.time_s + curr.dt_s
-        curr.web_mm = prev.web_mm
-        curr.r_throat_mm = prev.r_throat_mm
-
-        v_free_blowdown = max(cfg.mot.chamber_vol_m3 - prev.vol_mm3 * 1e-9, cfg.fid.solver.min_free_vol_m3)
-        at_m2 = prev.throat_area_mm2 * 1e-6
-        curr.pc_pa = integrate_chamber_pressure(
-            cfg, prev.pc_pa, curr.dt_s, 0.0, 0.0, v_free_blowdown, v_free_blowdown, at_m2, at_m2,
-        )
-
-        prev_geom = {
-            "vol_mm3": prev.vol_mm3,
-            "burning_area_mm2": 0.0,
-            "fixed_area_mm2": prev.fixed_area_mm2,
-            "web_rem_mm": prev.web_rem_mm,
-            "burn_mesh": None,
-            "fixed_mesh": prev.fixed_mesh,
-        }
-        return finalize_step(cfg, curr, prev, prev_geom)
-
-    # Branch 2: Active burning step sizing
-    pc_eq = estimate_eq_pressure_pa(cfg, prev.kn)
-    rb_bound = max(prev.rb_mm_s, prop_burn_rate_m_s(cfg, pc_eq) * 1e3)
-    dt_ign = cfg.fid.solver.dt_ignition_s if prev.pc_pa < cfg.fid.solver.ignition_pc_fraction * pc_eq else cfg.fid.solver.dt_max
-    dt_web = (cfg.fid.solver.dw_max_mm / rb_bound) if rb_bound > 0.0 else dt_ign
-    dt = min(cfg.fid.solver.dt_max, dt_ign, dt_web, t_rem)
-    if dt <= cfg.fid.solver.time_eps_s:
-        return None
-
-    # Branch 3: Exact burnout hitting inside this step
-    if prev.web_rem_mm <= prev.rb_mm_s * dt:
-        curr.dt_s = prev.web_rem_mm / prev.rb_mm_s
-        curr.time_s = prev.time_s + curr.dt_s
-        curr.web_mm = prev.web_mm + prev.web_rem_mm
-        curr.pc_pa, _, curr.r_throat_mm = coupled_pressure_erosion_step(
-            cfg, prev, curr.dt_s, 0.0, cfg.mot.chamber_vol_m3, True,
-        )
-        return finalize_step(cfg, curr, prev, None)
-
-    # Branch 4: Standard coupled burnback step (linear geometry predictor + single marching_cubes corrector)
-    curr.dt_s = dt
-    curr.time_s = prev.time_s + dt
-
-    dw_pred = prev.rb_mm_s * dt
-    ab_pred_mm2 = max(0.0, prev.burning_area_mm2 + prev.dab_dw_mm * dw_pred)
-    vol_pred_mm3 = max(0.0, prev.vol_mm3 + prev.dvol_dw_mm2 * dw_pred)
-
-    ab_pred_m2 = ab_pred_mm2 * 1e-6
-    v_pred_m3 = max(cfg.mot.chamber_vol_m3 - vol_pred_mm3 * 1e-9, cfg.fid.solver.min_free_vol_m3)
-    burning_pred = ab_pred_m2 > 0.0
-
-    curr.pc_pa, pc_pred, curr.r_throat_mm = coupled_pressure_erosion_step(
-        cfg, prev, dt, ab_pred_m2, v_pred_m3, burning_pred,
-    )
-    rb_pred = (prop_burn_rate_m_s(cfg, pc_pred) * 1e3) if burning_pred else 0.0
-    curr.web_mm = prev.web_mm + 0.5 * (prev.rb_mm_s + rb_pred) * dt
-
-    geom_new = extract_surface(cfg, grid, curr.web_mm, build_meshes=True)
-    return finalize_step(cfg, curr, prev, geom_new)
 
 def solve_burnback(
     cfg: MotorConfig,
@@ -606,22 +652,13 @@ def solve_burnback(
     on_step: Callable[[list[Step], float], None] | None = None,
 ) -> list[Step]:
     """Step through time t = 0..t_end coupling 3D burnback, unsteady Pc, and Pc-coupled throat erosion."""
-    geom_0 = extract_surface(cfg, grid, 0.0, build_meshes=True)
-    pc_0 = cfg.mot.p_amb_pa
-    if (not cfg.fid.physics.use_unsteady_pc_ode) and geom_0 is not None:
-        at_0_mm2 = np.pi * (cfg.mot.throat_radius_mm ** 2)
-        pc_0 = estimate_eq_pressure_pa(cfg, geom_0["burning_area_mm2"] / at_0_mm2)
-
-    step = finalize_step(
-        cfg,
-        Step(time_s=0.0, dt_s=0.0, web_mm=0.0, pc_pa=pc_0, r_throat_mm=cfg.mot.throat_radius_mm),
-        None,
-        geom_0,
-    )
+    step = calculate_next_step(cfg, grid, None)
+    assert step is not None
+    m_prop_0_kg = step.m_prop_kg
     steps = [step]
 
     while not (step.flag_thrust_ended or np.isclose(step.time_s, cfg.fid.solver.t_end, atol=cfg.fid.solver.time_eps_s)):
-        next_step = calculate_next_step(cfg, grid, step)
+        next_step = calculate_next_step(cfg, grid, step, m_prop_0_kg)
         if next_step is None:
             break
         if on_step is not None:
@@ -633,24 +670,7 @@ def solve_burnback(
         on_step(steps, t0)
     return steps
 
-# --- Console Reporting & Summary ---
-@dataclass(frozen=True)
-class SimSummary:
-    burn_time_s: float
-    m_consumed_kg: float
-    pc_max_pa: float
-    pc_avg_pa: float
-    thrust_max_kn: float
-    thrust_avg_kn: float
-    total_impulse_ns: float
-    isp_s: float
-    rt_final_mm: float
-    rt_delta_mm: float
-    time_events: list[tuple[float, str, str]]
-    c1_points: list[tuple[float, float, str, str, bool]]
-    c2_points: list[tuple[float, float, str, str, bool]]
-    web_events: list[tuple[float, str, str]]
-
+# --- Console Reporting & Event Markers ---
 def console_log_grid_ready(t0: float, grid: State_Grid) -> float:
     dt_init = time.perf_counter() - t0
     dx, dy, dz = grid.spacing
@@ -666,110 +686,67 @@ def console_on_step(steps: list[Step], t0: float) -> None:
     step_no = len(steps) - 1
     if step_no == 0:
         print(
-            f"{'No':>4} {'Elap':>6} {'Prog':>5} {'t':>6} {'t_brn':>6} {'dt':>6} {'w':>6} {'Rt':>6} "
-            f"{'Pc':>8} {'F':>6} {'Itot':>9} {'m_prop':>7} {'Ab':>7} {'Kn':>6} {'EXT':>3} {'END':>3}"
+            f"{'No':>4} {'Elap':>6} {'t':>6} {'t_brn':>6} {'dt':>6} {'w':>6} {'Rt':>6} "
+            f"{'Pc':>7} {'Pc_max':>7} {'Pc_avg':>7} {'F':>6} {'F_max':>6} {'F_avg':>6} "
+            f"{'Itot':>7} {'Isp':>6} {'m_prop':>7} {'Ab':>7} {'Kn':>6} {'EXT':>3} {'END':>3}"
         )
         print(
-            f"{'[-]':>4} {'[s]':>6} {'[%]':>5} {'[s]':>6} {'[s]':>6} {'[s]':>6} {'[mm]':>6} {'[mm]':>6} "
-            f"{'[Pa]':>8} {'[kN]':>6} {'[N·s]':>9} {'[kg]':>7} {'[mm2]':>7} {'[-]':>6} {'[-]':>3} {'[-]':>3}"
+            f"{'[-]':>4} {'[s]':>6} {'[s]':>6} {'[s]':>6} {'[s]':>6} {'[mm]':>6} {'[mm]':>6} "
+            f"{'[bar]':>7} {'[bar]':>7} {'[bar]':>7} {'[kN]':>6} {'[kN]':>6} {'[kN]':>6} "
+            f"{'[kN·s]':>7} {'[s]':>6} {'[kg]':>7} {'[mm2]':>7} {'[-]':>6} {'[-]':>3} {'[-]':>3}"
         )
-        print("-" * 124)
 
-    m_prop_0 = max(steps[0].m_prop_kg, 1e-9)
     elapsed = time.perf_counter() - t0
-    prog_pct = np.clip((1.0 - step.m_prop_kg / m_prop_0) * 100.0, 0.0, 100.0)
-
     print(
-        f"{step_no:4d} {elapsed:6.3f} {prog_pct:5.1f} {step.time_s:6.3f} {step.burn_time_s:6.3f} "
-        f"{step.dt_s:6.3f} {step.web_mm:6.2f} {step.r_throat_mm:6.2f} {step.pc_pa:8.0f} "
-        f"{step.thrust_kn:6.2f} {step.total_impulse_ns:9.1f} {step.m_prop_kg:7.3f} "
-        f"{step.burning_area_mm2:7.0f} {step.kn:6.1f} {int(step.flag_extinguished):>3} {int(step.flag_thrust_ended):>3}"
+        f"{step_no:4d} {elapsed:6.3f} {step.time_s:6.3f} {step.burn_time_s:6.3f} {step.dt_s:6.3f} "
+        f"{step.web_mm:6.2f} {step.r_throat_mm:6.2f} {step.pc_pa * 1e-5:7.2f} "
+        f"{step.pc_max_pa * 1e-5:7.2f} {step.pc_avg_pa * 1e-5:7.2f} {step.thrust_kn:6.2f} "
+        f"{step.thrust_max_kn:6.2f} {step.thrust_avg_kn:6.2f} {step.total_impulse_ns * 1e-3:7.2f} "
+        f"{step.isp_s:6.1f} {step.m_prop_kg:7.3f} {step.burning_area_mm2:7.0f} {step.kn:6.1f} "
+        f"{int(step.flag_extinguished):>3} {int(step.flag_thrust_ended):>3}"
     )
 
-def compute_sim_summary(cfg: MotorConfig, steps: list[Step]) -> SimSummary | None:
-    """Compute scalar summary metrics and chart event/peak markers from completed steps."""
+def compute_event_markers(steps: list[Step]) -> EventMarkers:
+    """Identify key ballistic and geometric transition markers for the 2D charts."""
+    markers = EventMarkers()
     if not steps:
-        return None
+        return markers
 
-    last = steps[-1]
     times = np.array([s.time_s for s in steps])
-    pc_pa = np.array([s.pc_pa for s in steps])
-    pc_mpa = pc_pa * 1e-6
+    pc_mpa = np.array([s.pc_pa * 1e-6 for s in steps])
     thrust_kn = np.array([s.thrust_kn for s in steps])
     m_prop = np.array([s.m_prop_kg for s in steps])
     webs_mm = np.array([s.web_mm for s in steps])
     kns = np.array([s.kn for s in steps])
     fixed_areas = np.array([s.fixed_area_mm2 for s in steps])
 
-    burn_t = max(last.burn_time_s, 1e-9)
-    m_consumed = max(steps[0].m_prop_kg - last.m_prop_kg, 1e-9)
-    isp_s = last.total_impulse_ns / (m_consumed * 9.80665)
-    f_avg_kn = (last.total_impulse_ns * 1e-3) / burn_t
-    pc_avg_pa = np.trapz(pc_pa, times) / burn_t
-
-    rt_final_mm = last.r_throat_mm
-    rt_delta_mm = rt_final_mm - cfg.mot.throat_radius_mm
-
     idx_meop = int(np.argmax(pc_mpa))
     idx_fmax = int(np.argmax(thrust_kn))
-    c1_points = [
+    markers.c1_points = (
         (times[idx_meop], pc_mpa[idx_meop], f"MEOP ({pc_mpa[idx_meop]:.2f} MPa)", "crimson", False),
         (times[idx_fmax], thrust_kn[idx_fmax], f"F_max ({thrust_kn[idx_fmax]:.2f} kN)", "navy", True),
-    ]
+    )
 
     burnout_mask = m_prop <= 0.0
-    time_events = []
     if np.any(burnout_mask):
         t_bo = times[int(np.argmax(burnout_mask))]
-        time_events.append((t_bo, f"Burnout ({t_bo:.2f} s)", "black"))
+        markers.time_events = ((t_bo, f"Burnout ({t_bo:.2f} s)", "black"),)
 
     idx_kn_max = int(np.argmax(kns))
     t0, kn0 = times.item(0), kns.item(0)
-    c2_points = [
+    markers.c2_points = (
         (t0, kn0, f"Kn_init ({kn0:.0f})", "teal", True),
         (times[idx_kn_max], kns[idx_kn_max], f"Kn_max ({kns[idx_kn_max]:.0f})", "crimson", True),
-    ]
+    )
 
-    web_events = []
     if len(fixed_areas) > 1:
         f0 = fixed_areas.item(0)
         sliver_mask = fixed_areas > f0 * 1.05 + 10.0
         if np.any(sliver_mask):
             w_sliver = webs_mm[int(np.argmax(sliver_mask))]
-            web_events.append((w_sliver, f"Wall Contact / Sliver ({w_sliver:.1f} mm)", "purple"))
+            markers.web_events = ((w_sliver, f"Wall Contact / Sliver ({w_sliver:.1f} mm)", "purple"),)
 
-    return SimSummary(
-        burn_time_s=burn_t,
-        m_consumed_kg=m_consumed,
-        pc_max_pa=np.max(pc_pa),
-        pc_avg_pa=pc_avg_pa,
-        thrust_max_kn=np.max(thrust_kn),
-        thrust_avg_kn=f_avg_kn,
-        total_impulse_ns=last.total_impulse_ns,
-        isp_s=isp_s,
-        rt_final_mm=rt_final_mm,
-        rt_delta_mm=rt_delta_mm,
-        time_events=time_events,
-        c1_points=c1_points,
-        c2_points=c2_points,
-        web_events=web_events,
-    )
-
-def console_print_summary(summary: SimSummary | None) -> None:
-    if summary is None:
-        return
-    print("-" * 124)
-    print(
-        f"Burn Time: {summary.burn_time_s:.3f} s | Propellant Burned: {summary.m_consumed_kg:.2f} kg"
-    )
-    print(
-        f"          Pc max/avg: {summary.pc_max_pa:.0f} / {summary.pc_avg_pa:.0f} Pa | "
-        f"Thrust max/avg: {summary.thrust_max_kn:.2f} / {summary.thrust_avg_kn:.2f} kN"
-    )
-    print(
-        f"          Total Impulse: {summary.total_impulse_ns:.1f} N·s | "
-        f"Delivered Isp: {summary.isp_s:.1f} s | Final Throat R: {summary.rt_final_mm:.2f} mm (+{summary.rt_delta_mm:.2f} mm)"
-    )
+    return markers
 
 # --- PyVista Visualization ---
 @dataclass
@@ -789,8 +766,8 @@ def create_multi_chart(
     y2_label: str,
     y1_color: str = "darkorange",
     y2_color: str = "royalblue",
-    event_markers: list[tuple[float, str, str]] | None = None,
-    point_markers: list[tuple[float, float, str, str, bool]] | None = None,
+    event_markers: tuple = (),
+    point_markers: tuple = (),
 ) -> MultiChart:
     chart = pv.Chart2D()
     chart.title, chart.x_label, chart.y_label, chart.grid = title, x_label, y1_label, True
@@ -818,11 +795,11 @@ def create_multi_chart(
     right_axis.SetRange(0.0, y2_max)
     right_axis.SetBehavior(1)
 
-    for x_ev, ev_label, ev_color in event_markers or ():
+    for x_ev, ev_label, ev_color in event_markers:
         if 0.0 < x_ev <= x_max:
             chart.line([x_ev, x_ev], [0.0, y1_max], color=ev_color, width=1.6, style=":", label=ev_label)
 
-    for px, py, pt_label, pt_color, on_right in point_markers or ():
+    for px, py, pt_label, pt_color, on_right in point_markers:
         pt = chart.scatter([px], [py], color=pt_color, size=11, style="d", label=pt_label)
         if on_right:
             chart.SetPlotCorner(pt, 1)
@@ -833,9 +810,9 @@ def create_multi_chart(
     chart.SetPlotCorner(m2, 1)
     return MultiChart(chart, vline, m1, m2)
 
-def ui_show_results(steps: list[Step], summary: SimSummary | None) -> None:
+def ui_show_results(steps: list[Step], markers: EventMarkers) -> None:
     """Display interactive 3D grain and three vertically stacked dual-axis charts in pure PyVista."""
-    if not steps or summary is None:
+    if not steps:
         return
 
     times = np.array([s.time_s for s in steps])
@@ -855,7 +832,7 @@ def ui_show_results(steps: list[Step], summary: SimSummary | None) -> None:
     c1 = create_multi_chart(
         times, pc_mpa, thrust_kn, "Chamber Pressure Pc(t) & Thrust F(t)",
         "Time [s]", "Pc [MPa]", "Thrust F [kN]", "darkorange", "royalblue",
-        summary.time_events, summary.c1_points,
+        markers.time_events, markers.c1_points,
     )
     plotter.add_chart(c1.chart)
 
@@ -863,7 +840,7 @@ def ui_show_results(steps: list[Step], summary: SimSummary | None) -> None:
     c2 = create_multi_chart(
         times, at_cm2, kns, "Throat Area At(t) & Klemmung Kn(t)",
         "Time [s]", "Throat Area At [cm²]", "Kn [-]", "firebrick", "slateblue",
-        summary.time_events, summary.c2_points,
+        markers.time_events, markers.c2_points,
     )
     plotter.add_chart(c2.chart)
 
@@ -871,7 +848,7 @@ def ui_show_results(steps: list[Step], summary: SimSummary | None) -> None:
     c3 = create_multi_chart(
         webs_mm, areas_cm2, m_prop, "Burning Area Ab(w) & Propellant Mass m_prop(w)",
         "Web Burned [mm]", "Area Ab [cm²]", "m_prop [kg]", "seagreen", "darkcyan",
-        summary.web_events, None,
+        markers.web_events, (),
     )
     plotter.add_chart(c3.chart)
 
@@ -945,9 +922,8 @@ def main() -> None:
     t0 = console_log_grid_ready(t0, grid)
 
     steps = solve_burnback(cfg, grid, t0, on_step=console_on_step)
-    summary = compute_sim_summary(cfg, steps)
-    console_print_summary(summary)
-    ui_show_results(steps, summary)
+    markers = compute_event_markers(steps)
+    ui_show_results(steps, markers)
 
 if __name__ == "__main__":
     main()
