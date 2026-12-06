@@ -3,8 +3,19 @@
 # keep the units consistent throughout the simulation.
 # use lambdas if they are necessary.
 # use a single empty line to separate functions and classes.
-# UPCOMING CHANGES
+#
+# CLOSE-TERM CHANGES
+# why are we calculating t_burn? it looks unnecessary.
+# why blowback takes so long? do we really need to have small dt there? same goes for ignition.
+# do we need to calculate and draw the inhibited surface? maybe we can just draw the burning surface. 
 # in 2D graphs, add a line for F_avg. i want to see it on the same graph as force and pressure. maybe you can use the event marker for this purpose?
+# console output. name the strings as varname and units. after the end, print units and varname.
+#
+# FUTURE CHANGES
+# Split the file into clean modules (config.py, solver.py, viewer.py, maybe more)
+# Add TOML configuration loading/saving for initial and current design (initial.toml / current.toml)
+# Add 1D erosive burning to ParaPhysics
+# enable parametric optimization runs. how to input geometry? maybe a separate file with a function that returns a MotorConfig object. maybe a separate file for each geometry type. maybe a single file with multiple functions for each geometry type.
 
 import time
 from collections.abc import Callable
@@ -27,11 +38,11 @@ Circle2D = tuple[float, float, float]
 # --- Physical Motor Design ---
 @dataclass(frozen=True)
 class ParaPro:
-    rho_p: float = 1720.0         # [kg/m^3]
+    rho_p:  float = 1720.0         # [kg/m^3]
     c_star: float = 1520.0        # [m/s]
     burn_a: float = 5.603087e-6   # [m/s / Pa^n]
     burn_n: float = 0.49887       # [-]
-    gamma: float = 1.20           # [-] ratio of specific heats
+    gamma:  float = 1.20           # [-] ratio of specific heats
     r_gas_j_kgk: float = 310.0    # [J/(kg·K)] combustion gas constant
     t_flame_k: float = 3100.0     # [K] flame temperature
 
