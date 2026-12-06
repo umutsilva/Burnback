@@ -1,5 +1,5 @@
 # DON't DELETE THESE COMMENTS!!!
-# don't float cast unless its absolutely necessary.
+# don't float cast unless it is absolutely necessary.
 # keep the units consistent throughout the simulation.
 # use lambdas if they are necessary.
 # use a single empty line to separate functions and classes.
@@ -17,31 +17,12 @@ from scipy.ndimage import map_coordinates
 from shapely.geometry import Point, Polygon
 from skimage.measure import marching_cubes
 
-@dataclass(frozen=True)
-class ParaSim:
-    nx: int = 80
-    ny: int = 80
-    nz: int = 250
-    dt_max: float = 0.30
-    dw_max_mm: float = 2.0
-    t_end: float = 4.0
-    # Solver time-stepping & cutoff thresholds
-    dt_ignition_s: float = 0.005
-    ignition_pc_fraction: float = 0.90
-    blowdown_dt_factor: float = 0.25
-    blowdown_pc_ratio: float = 1.02
-    thrust_cutoff_kn: float = 1e-3
-    min_free_vol_m3: float = 1e-6
-    time_eps_s: float = 1e-9
-    # Geometric & SDF numerical parameters
-    inhibitor_eps_mm: float = 0.25
-    envelope_offset_mm: float = 1e-3
-    empty_geom_dist_mm: float = 1e6
-    # Mesh classification tolerance multipliers
-    wall_skin_tol_factor: float = 0.20
-    envelope_margin_factor: float = 0.25
-    fixed_tol_factor: float = 0.50
+Point2D     = tuple[float, float]
+Poly2D      = tuple[Point2D, ...]
+MultiPoly2D = tuple[Poly2D, ...]
+Circle2D    = tuple[float, float, float]
 
+# --- Physical Motor Design ---
 @dataclass(frozen=True)
 class ParaPro:
     rho_p: float = 1720.0         # [kg/m^3]
@@ -61,17 +42,11 @@ class ParaMot:
     cf: float = 1.45
     chamber_vol_m3: float = 0.035          # total internal casing + convergent nozzle volume [m^3]
     p_amb_pa: float = 101300.0             # ambient / initial chamber pressure [Pa]
-    substeps_ode: int = 20                 # internal substeps per solver step for dPc/dt
-
-@dataclass(frozen=True)
-class Geo_ZR_Env:
-    length_mm: float = 1310.47
-    radius_mm: float = 88.0
 
 @dataclass(frozen=True)
 class Geo_ZR_Grain:
     # Closed 2D (z, r) [mm] polygon defining the base solid propellant cross-section
-    solid_poly_zr: tuple[tuple[float, float], ...] = (
+    solid_poly_zr: Poly2D = (
         (0.00, 33.2464),
         (0.00, 87.12),
         (131.047, 87.12),
@@ -83,17 +58,17 @@ class Geo_ZR_Grain:
         (945.8972, 33.748),
     )
     # 2D (z, r) [mm] polygons subtracted from solid_poly_zr
-    void_polys_zr: tuple[tuple[tuple[float, float], ...], ...] = (
+    void_polys_zr: MultiPoly2D = (
         ((3.00, 58.94), (3.00, 90.00), (-16.00, 90.00), (-16.00, 39.94)),
         ((1326.47, 30.32), (1326.47, 90.00), (1297.47, 90.00), (1297.47, 64.88)),
     )
     # 2D (z_center, r_center, r_minor) [mm] circular voids subtracted from solid_poly_zr
-    void_circles_zr: tuple[tuple[float, float, float], ...] = (
+    void_circles_zr: tuple[Circle2D, ...] = (
         (0.0, 71.5, 11.0),
         (1297.47, 73.40, 5.5),
     )
     # 2D (z, r) [mm] polylines marking inhibited surfaces (buffered by inhibitor_eps_mm)
-    inhibitor_lines_zr: tuple[tuple[tuple[float, float], ...], ...] = (
+    inhibitor_lines_zr: MultiPoly2D = (
         (
             (0.00, 87.12),
             (131.047, 87.12),
@@ -104,7 +79,7 @@ class Geo_ZR_Grain:
         ),
     )
     # Optional 2D (z, r) [mm] polygons marking inhibited zones
-    inhibitor_polys_zr: tuple[tuple[tuple[float, float], ...], ...] = ()
+    inhibitor_polys_zr: MultiPoly2D = ()
 
 @dataclass(frozen=True)
 class Geo_XY_Finocyl:
@@ -116,14 +91,48 @@ class Geo_XY_Finocyl:
     z_taper_start_mm: float = 1060.47
     taper_angle_deg: float = 20.0
 
+# --- Fidelity & Execution Settings ---
+@dataclass(frozen=True)
+class ParaSolver:
+    n_voxels: int = 1e6
+    axial_stretch: float = 2.0
+    dt_max: float = 0.30
+    dw_max_mm: float = 2.0
+    t_end: float = 4.0
+    dt_ignition_s: float = 0.005
+    ignition_pc_fraction: float = 0.90
+    blowdown_dt_factor: float = 0.25
+    blowdown_pc_ratio: float = 1.02
+    thrust_cutoff_kn: float = 1e-3
+    min_free_vol_m3: float = 1e-6
+    time_eps_s: float = 1e-9
+    substeps_ode: int = 20
+    vol_sub_samples: int = 4
+
+@dataclass(frozen=True)
+class ParaPhysics:
+    enable_throat_erosion: bool = True
+    use_unsteady_pc_ode: bool = True
+
+@dataclass(frozen=True)
+class ParaFid:
+    solver: ParaSolver = ParaSolver()
+    physics: ParaPhysics = ParaPhysics()
+    # Geometric & SDF numerical tolerances
+    inhibitor_eps_mm: float = 0.25
+    envelope_offset_mm: float = 1e-3
+    empty_geom_dist_mm: float = 1e6
+    wall_skin_tol_factor: float = 0.20
+    envelope_margin_factor: float = 0.25
+    fixed_tol_factor: float = 0.50
+
 @dataclass(frozen=True)
 class MotorConfig:
-    sim: ParaSim = ParaSim()
     pro: ParaPro = ParaPro()
     mot: ParaMot = ParaMot()
-    env: Geo_ZR_Env = Geo_ZR_Env()
     grain: Geo_ZR_Grain = Geo_ZR_Grain()
     finocyl: Geo_XY_Finocyl | None = Geo_XY_Finocyl()
+    fid: ParaFid = ParaFid()
 
 @dataclass(frozen=True)
 class State_Grid:
@@ -178,13 +187,10 @@ def srm_nozzle_mdot_kg_s(cfg: MotorConfig, pc_pa: float, at_m2: float) -> float:
     return pc_pa * at_m2 * np.sqrt(max(0.0, term))
 
 def srm_erosion_rate_mm_s(cfg: MotorConfig, pc_pa: float) -> float:
-    if cfg.mot.throat_erosion_ref_mm_s <= 0.0 or pc_pa <= cfg.mot.p_amb_pa:
+    if (not cfg.fid.physics.enable_throat_erosion) or cfg.mot.throat_erosion_ref_mm_s <= 0.0 or pc_pa <= cfg.mot.p_amb_pa:
         return 0.0
     p_ref = max(cfg.mot.throat_erosion_p_ref_pa, 1.0)
     return cfg.mot.throat_erosion_ref_mm_s * ((pc_pa / p_ref) ** cfg.mot.throat_erosion_exp)
-
-def circle_area_m2(radius_mm: float) -> float:
-    return np.pi * ((radius_mm * 1e-3) ** 2)
 
 def estimate_eq_pressure_pa(cfg: MotorConfig, kn: float) -> float:
     if kn <= 0.0:
@@ -205,7 +211,7 @@ def initialize_2d_profiles(cfg: MotorConfig):
     if voids:
         grain_phys = grain_phys.difference(shapely.union_all(voids))
 
-    masks = [shapely.LineString(line_pts).buffer(cfg.sim.inhibitor_eps_mm) for line_pts in cfg.grain.inhibitor_lines_zr]
+    masks = [shapely.LineString(line_pts).buffer(cfg.fid.inhibitor_eps_mm) for line_pts in cfg.grain.inhibitor_lines_zr]
     masks.extend(Polygon(poly_pts).buffer(0) for poly_pts in cfg.grain.inhibitor_polys_zr)
 
     boundary = grain_phys.boundary
@@ -240,21 +246,37 @@ def initialize_finocyl_sdf(cfg: MotorConfig, Z: np.ndarray, rad: np.ndarray, the
     dist_in = np.minimum(0.0, np.maximum.reduce(distances, axis=0))
     return dist_out + dist_in
 
-def initialize_grain_sdfs(
-    cfg: MotorConfig,
-    Z: np.ndarray,
-    rad: np.ndarray,
-    theta: np.ndarray,
-    spacing: tuple[float, float, float],
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Evaluate 3D (phi_envelope, d_fixed, phi_burn_initial) from 2D profile + optional 3D finocyl."""
+def build_state_grid(cfg: MotorConfig) -> State_Grid:
+    """Derive domain bounds from grain geometry, size grid from n_voxels & axial_stretch, and build 3D SDFs."""
     poly, burn_geom, fixed_geom = initialize_2d_profiles(cfg)
+    z_min_g, _, z_max_g, r_max_g = poly.bounds
 
-    z_min, z_max = Z[0, 0, 0], Z[0, 0, -1]
-    r_max = np.max(rad)
-    z_1d = np.linspace(z_min, z_max, max(Z.shape[2] * 4, 600))
-    r_1d = np.linspace(0.0, r_max, max(int(r_max / 0.25), 400))
+    lx = 2.0 * r_max_g
+    ly = 2.0 * r_max_g
+    lz = z_max_g - z_min_g
 
+    h_xy = ((lx * ly * lz) / (cfg.fid.solver.n_voxels * cfg.fid.solver.axial_stretch)) ** (1.0 / 3.0)
+    h_z = h_xy * cfg.fid.solver.axial_stretch
+
+    nx = max(4, round(lx / h_xy) + 1)
+    ny = max(4, round(ly / h_xy) + 1)
+    nz = max(4, round(lz / h_z) + 1)
+
+    dx = lx / (nx - 1)
+    dy = ly / (ny - 1)
+    dz = lz / (nz - 1)
+    spacing = (dx, dy, dz)
+
+    x = np.linspace(-r_max_g - dx, r_max_g + dx, nx + 2)
+    y = np.linspace(-r_max_g - dy, r_max_g + dy, ny + 2)
+    z = np.linspace(z_min_g - dz, z_max_g + dz, nz + 2)
+
+    X, Y, Z = np.meshgrid(x, y, z, indexing="ij")
+    rad = np.hypot(X, Y)
+    theta = np.arctan2(Y, X)
+
+    z_1d = np.linspace(z[0], z[-1], max(Z.shape[2] * 4, 600))
+    r_1d = np.linspace(0.0, np.max(rad), max(int(np.max(rad) / 0.25), 400))
     Zg, Rg = np.meshgrid(z_1d, r_1d, indexing="ij")
     pts_2d = shapely.points(Zg.ravel(), Rg.ravel())
 
@@ -263,119 +285,41 @@ def initialize_grain_sdfs(
     d_burn_2d = (
         shapely.distance(pts_2d, burn_geom).reshape(Zg.shape)
         if not burn_geom.is_empty
-        else np.full(Zg.shape, cfg.sim.empty_geom_dist_mm)
+        else np.full(Zg.shape, cfg.fid.empty_geom_dist_mm)
     )
     d_fixed_2d = (
         shapely.distance(pts_2d, fixed_geom).reshape(Zg.shape)
         if not fixed_geom.is_empty
-        else np.full(Zg.shape, cfg.sim.empty_geom_dist_mm)
+        else np.full(Zg.shape, cfg.fid.empty_geom_dist_mm)
     )
 
-    phi_env_2d = sign_2d * d_all_2d - cfg.sim.envelope_offset_mm
+    phi_env_2d = sign_2d * d_all_2d - cfg.fid.envelope_offset_mm
     in_void_2d = (sign_2d < 0.0) & (d_burn_2d <= d_fixed_2d)
     phi_burn_2d = np.where(in_void_2d, -d_burn_2d, d_burn_2d)
 
     query_zr = np.column_stack((Z.ravel(), rad.ravel()))
-
-    def to_3d(field: np.ndarray) -> np.ndarray:
-        return interpn((z_1d, r_1d), field, query_zr, bounds_error=False, fill_value=None).reshape(Z.shape)
-
-    phi_envelope = to_3d(phi_env_2d)
-    d_fixed = to_3d(d_fixed_2d)
-    phi_burn_initial = to_3d(phi_burn_2d)
+    phi_envelope = interpn((z_1d, r_1d), phi_env_2d, query_zr, bounds_error=False, fill_value=None).reshape(Z.shape)
+    d_fixed = interpn((z_1d, r_1d), d_fixed_2d, query_zr, bounds_error=False, fill_value=None).reshape(Z.shape)
+    phi_burn_initial = interpn((z_1d, r_1d), phi_burn_2d, query_zr, bounds_error=False, fill_value=None).reshape(Z.shape)
 
     if cfg.finocyl is not None:
-        phi_fin = initialize_finocyl_sdf(cfg, Z, rad, theta)
-        phi_burn_initial = np.minimum(phi_burn_initial, phi_fin)
+        phi_burn_initial = np.minimum(phi_burn_initial, initialize_finocyl_sdf(cfg, Z, rad, theta))
 
     # Re-initialize full signed distance across zero-crossing to avoid a C0 stitch seam
     masked_phi = np.ma.MaskedArray(phi_burn_initial, mask=(phi_envelope < -2.0 * max(spacing)))
-    phi_fmm = np.asarray(skfmm.distance(masked_phi, dx=spacing, order=2).filled(cfg.sim.empty_geom_dist_mm))
+    phi_fmm = np.asarray(skfmm.distance(masked_phi, dx=spacing, order=2).filled(cfg.fid.empty_geom_dist_mm))
     h_max = max(spacing)
     blend = np.clip((phi_burn_initial + h_max) / (2.0 * h_max), 0.0, 1.0)
     phi_burn_initial = (1.0 - blend) * phi_burn_initial + blend * phi_fmm
 
-    return phi_envelope, d_fixed, phi_burn_initial
-
-def build_state_grid(cfg: MotorConfig) -> State_Grid:
-    """Build the 3D Cartesian grid and SDF arrays."""
-    dx = (2.0 * cfg.env.radius_mm) / (cfg.sim.nx - 1)
-    dy = (2.0 * cfg.env.radius_mm) / (cfg.sim.ny - 1)
-    dz = cfg.env.length_mm / (cfg.sim.nz - 1)
-
-    x = np.linspace(-cfg.env.radius_mm - dx, cfg.env.radius_mm + dx, cfg.sim.nx + 2)
-    y = np.linspace(-cfg.env.radius_mm - dy, cfg.env.radius_mm + dy, cfg.sim.ny + 2)
-    z = np.linspace(-dz, cfg.env.length_mm + dz, cfg.sim.nz + 2)
-
-    X, Y, Z = np.meshgrid(x, y, z, indexing="ij")
-    phi_env, d_fixed, phi_burn = initialize_grain_sdfs(
-        cfg, Z, np.hypot(X, Y), np.arctan2(Y, X), (dx, dy, dz),
-    )
-
     return State_Grid(
         axes=(x, y, z),
-        spacing=(dx, dy, dz),
+        spacing=spacing,
         origin=np.array([x[0], y[0], z[0]]),
-        phi_envelope=phi_env,
+        phi_envelope=phi_envelope,
         d_fixed=d_fixed,
-        phi_burn_initial=phi_burn,
+        phi_burn_initial=phi_burn_initial,
     )
-
-def mesh_to_polydata(verts: np.ndarray, faces: np.ndarray) -> pv.PolyData | None:
-    """Convert triangle vertices and faces into a PyVista PolyData mesh."""
-    if len(faces) == 0:
-        return None
-    pv_faces = np.column_stack((np.full(len(faces), 3), faces)).ravel()
-    return pv.PolyData(verts, pv_faces)
-
-def compute_sdf_volume_mm3(phi: np.ndarray, spacing: tuple[float, float, float], n_sub: int = 4) -> float:
-    """Compute solid volume (phi > 0) in [mm^3] via sub-cell trilinear quadrature on boundary cells."""
-    dv = spacing[0] * spacing[1] * spacing[2]
-    h_diag = np.hypot(np.hypot(spacing[0], spacing[1]), spacing[2])
-
-    # Interior cells away from the zero-level surface are fully solid
-    interior_count = np.count_nonzero(phi[:-1, :-1, :-1] > h_diag)
-
-    # Boundary cells straddling phi = 0 (at least one corner > 0, and min corner <= h_diag)
-    c000 = phi[:-1, :-1, :-1]
-    c100 = phi[1:, :-1, :-1]
-    c010 = phi[:-1, 1:, :-1]
-    c110 = phi[1:, 1:, :-1]
-    c001 = phi[:-1, :-1, 1:]
-    c101 = phi[1:, :-1, 1:]
-    c011 = phi[:-1, 1:, 1:]
-    c111 = phi[1:, 1:, 1:]
-
-    c_max = np.maximum.reduce([c000, c100, c010, c110, c001, c101, c011, c111])
-    boundary_mask = (c000 <= h_diag) & (c_max > 0.0)
-
-    if not np.any(boundary_mask):
-        return interior_count * dv
-
-    sub_1d = (np.arange(n_sub) + 0.5) / n_sub
-    sx, sy, sz = np.meshgrid(sub_1d, sub_1d, sub_1d, indexing="ij")
-    sx, sy, sz = sx.ravel(), sy.ravel(), sz.ravel()
-
-    v000 = c000[boundary_mask][:, None]
-    v100 = c100[boundary_mask][:, None]
-    v010 = c010[boundary_mask][:, None]
-    v110 = c110[boundary_mask][:, None]
-    v001 = c001[boundary_mask][:, None]
-    v101 = c101[boundary_mask][:, None]
-    v011 = c011[boundary_mask][:, None]
-    v111 = c111[boundary_mask][:, None]
-
-    c00 = v000 * (1.0 - sx) + v100 * sx
-    c10 = v010 * (1.0 - sx) + v110 * sx
-    c01 = v001 * (1.0 - sx) + v101 * sx
-    c11 = v011 * (1.0 - sx) + v111 * sx
-
-    c0 = c00 * (1.0 - sy) + c10 * sy
-    c1 = c01 * (1.0 - sy) + c11 * sy
-    phi_sub = c0 * (1.0 - sz) + c1 * sz
-
-    boundary_frac = np.sum(phi_sub > 0.0) / (n_sub ** 3)
-    return (interior_count + boundary_frac) * dv
 
 def extract_surface(
     cfg: MotorConfig,
@@ -394,18 +338,14 @@ def extract_surface(
 
     # Classify at vertices first, then take majority per triangle for cleaner surface boundaries
     vert_coords = ((verts - grid.origin) / np.asarray(grid.spacing)).T
-
-    def interp_v(arr: np.ndarray) -> np.ndarray:
-        return map_coordinates(arr, vert_coords, order=1, mode="nearest")
-
-    v_env = interp_v(grid.phi_envelope)
-    v_burn = interp_v(grid.phi_burn_initial) - web_mm
-    v_dfix = interp_v(grid.d_fixed)
+    v_env = map_coordinates(grid.phi_envelope, vert_coords, order=1, mode="nearest")
+    v_burn = map_coordinates(grid.phi_burn_initial, vert_coords, order=1, mode="nearest") - web_mm
+    v_dfix = map_coordinates(grid.d_fixed, vert_coords, order=1, mode="nearest")
 
     h_min, h_max = min(grid.spacing), max(grid.spacing)
-    vert_fixed = (v_dfix < cfg.sim.wall_skin_tol_factor * h_min) | (
-        (v_env <= v_burn + cfg.sim.envelope_margin_factor * h_min)
-        & (v_dfix < cfg.sim.fixed_tol_factor * h_max)
+    vert_fixed = (v_dfix < cfg.fid.wall_skin_tol_factor * h_min) | (
+        (v_env <= v_burn + cfg.fid.envelope_margin_factor * h_min)
+        & (v_dfix < cfg.fid.fixed_tol_factor * h_max)
     )
     fixed_mask = np.sum(vert_fixed[faces], axis=1) >= 2
     burning_mask = ~fixed_mask
@@ -413,15 +353,56 @@ def extract_surface(
     p1, p2, p3 = verts[faces[:, 0]], verts[faces[:, 1]], verts[faces[:, 2]]
     tri_areas = 0.5 * np.linalg.norm(np.cross(p2 - p1, p3 - p1), axis=1)
 
+    # Sub-cell trilinear quadrature on boundary cells for accurate solid volume (phi > 0)
+    dv = grid.spacing[0] * grid.spacing[1] * grid.spacing[2]
+    h_diag = np.hypot(np.hypot(grid.spacing[0], grid.spacing[1]), grid.spacing[2])
+    c000 = phi[:-1, :-1, :-1]
+    c100 = phi[1:, :-1, :-1]
+    c010 = phi[:-1, 1:, :-1]
+    c110 = phi[1:, 1:, :-1]
+    c001 = phi[:-1, :-1, 1:]
+    c101 = phi[1:, :-1, 1:]
+    c011 = phi[:-1, 1:, 1:]
+    c111 = phi[1:, 1:, 1:]
+
+    interior_count = np.count_nonzero(c000 > h_diag)
+    c_max = np.maximum.reduce([c000, c100, c010, c110, c001, c101, c011, c111])
+    boundary_mask = (c000 <= h_diag) & (c_max > 0.0)
+
+    if np.any(boundary_mask):
+        n_sub = cfg.fid.solver.vol_sub_samples
+        sub_1d = (np.arange(n_sub) + 0.5) / n_sub
+        sx, sy, sz = np.meshgrid(sub_1d, sub_1d, sub_1d, indexing="ij")
+        sx, sy, sz = sx.ravel(), sy.ravel(), sz.ravel()
+
+        c00 = c000[boundary_mask][:, None] * (1.0 - sx) + c100[boundary_mask][:, None] * sx
+        c10 = c010[boundary_mask][:, None] * (1.0 - sx) + c110[boundary_mask][:, None] * sx
+        c01 = c001[boundary_mask][:, None] * (1.0 - sx) + c101[boundary_mask][:, None] * sx
+        c11 = c011[boundary_mask][:, None] * (1.0 - sx) + c111[boundary_mask][:, None] * sx
+        phi_sub = (c00 * (1.0 - sy) + c10 * sy) * (1.0 - sz) + (c01 * (1.0 - sy) + c11 * sy) * sz
+        vol_mm3 = (interior_count + np.sum(phi_sub > 0.0) / (n_sub ** 3)) * dv
+    else:
+        vol_mm3 = interior_count * dv
+
     result = {
         "burning_area_mm2": np.sum(tri_areas * burning_mask),
         "fixed_area_mm2": np.sum(tri_areas * fixed_mask),
         "web_rem_mm": web_rem_mm,
-        "vol_mm3": compute_sdf_volume_mm3(phi, grid.spacing),
+        "vol_mm3": vol_mm3,
     }
     if build_meshes:
-        result["burn_mesh"] = mesh_to_polydata(verts, faces[burning_mask])
-        result["fixed_mesh"] = mesh_to_polydata(verts, faces[fixed_mask])
+        burn_faces = faces[burning_mask]
+        fixed_faces = faces[fixed_mask]
+        result["burn_mesh"] = (
+            pv.PolyData(verts, np.column_stack((np.full(len(burn_faces), 3), burn_faces)).ravel())
+            if len(burn_faces) > 0
+            else None
+        )
+        result["fixed_mesh"] = (
+            pv.PolyData(verts, np.column_stack((np.full(len(fixed_faces), 3), fixed_faces)).ravel())
+            if len(fixed_faces) > 0
+            else None
+        )
     return result
 
 # --- 0D Ballistics & Time Integration ---
@@ -436,12 +417,16 @@ def integrate_chamber_pressure(
     at_0_m2: float,
     at_1_m2: float,
 ) -> float:
-    """Integrate 0D unsteady chamber pressure ODE over dt_step via RK4 sub-stepping."""
+    """Integrate 0D unsteady chamber pressure ODE over dt_step via RK4, or evaluate quasi-steady equilibrium."""
+    if not cfg.fid.physics.use_unsteady_pc_ode:
+        kn_1 = (ab_1_m2 / at_1_m2) if at_1_m2 > 0.0 else 0.0
+        return estimate_eq_pressure_pa(cfg, kn_1)
+
     if dt_step <= 0.0:
         return pc_pa_0
 
     rt = cfg.pro.r_gas_j_kgk * cfg.pro.t_flame_k
-    n_sub = max(1, cfg.mot.substeps_ode)
+    n_sub = max(1, cfg.fid.solver.substeps_ode)
     h = dt_step / n_sub
     dv_dt = (v_free_1_m3 - v_free_0_m3) / dt_step
 
@@ -449,7 +434,7 @@ def integrate_chamber_pressure(
         p_eff = max(p_pa, cfg.mot.p_amb_pa)
         ab = ab_0_m2 + alpha * (ab_1_m2 - ab_0_m2)
         at = at_0_m2 + alpha * (at_1_m2 - at_0_m2)
-        v_free = max(v_free_0_m3 + alpha * (v_free_1_m3 - v_free_0_m3), cfg.sim.min_free_vol_m3)
+        v_free = max(v_free_0_m3 + alpha * (v_free_1_m3 - v_free_0_m3), cfg.fid.solver.min_free_vol_m3)
 
         rb = prop_burn_rate_m_s(cfg, p_eff) if ab > 0.0 else 0.0
         mdot_gen = cfg.pro.rho_p * ab * rb
@@ -466,8 +451,9 @@ def integrate_chamber_pressure(
         p = max(cfg.mot.p_amb_pa, p + (h / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4))
     return p
 
-def populate_step_geometry(step: Step, geom: dict | None, prev_extinguished: bool) -> None:
-    """Assign geometry and combustion state fields on a Step from extracted surface data."""
+def finalize_step(cfg: MotorConfig, step: Step, prev: Step | None, geom: dict | None) -> Step:
+    """Populate geometry, ballistic rates, flags, and cumulative metrics on a Step."""
+    prev_extinguished = prev.flag_extinguished if prev is not None else False
     if geom is None:
         step.flag_extinguished = True
         step.vol_mm3 = 0.0
@@ -485,13 +471,11 @@ def populate_step_geometry(step: Step, geom: dict | None, prev_extinguished: boo
         step.burn_mesh = None if step.flag_extinguished else geom["burn_mesh"]
         step.fixed_mesh = geom["fixed_mesh"]
 
-def populate_step_ballistics(cfg: MotorConfig, step: Step, prev: Step | None) -> None:
-    """Assign derived ballistic, throat, flag, and cumulative performance fields on a Step."""
     step.throat_area_mm2 = np.pi * (step.r_throat_mm ** 2)
     step.kn = (step.burning_area_mm2 / step.throat_area_mm2) if step.throat_area_mm2 > 0.0 else 0.0
-    step.flag_thrust_ended = step.flag_extinguished and (step.pc_pa <= cfg.mot.p_amb_pa * cfg.sim.blowdown_pc_ratio)
+    step.flag_thrust_ended = step.flag_extinguished and (step.pc_pa <= cfg.mot.p_amb_pa * cfg.fid.solver.blowdown_pc_ratio)
 
-    at_m2 = circle_area_m2(step.r_throat_mm)
+    at_m2 = step.throat_area_mm2 * 1e-6
     step.thrust_kn = ((cfg.mot.cf * step.pc_pa * at_m2) * 1e-3) if step.pc_pa > cfg.mot.p_amb_pa else 0.0
     step.rb_mm_s = (prop_burn_rate_m_s(cfg, step.pc_pa) * 1e3) if not step.flag_extinguished else 0.0
     step.rt_dot_mm_s = srm_erosion_rate_mm_s(cfg, step.pc_pa) if not step.flag_extinguished else 0.0
@@ -502,7 +486,7 @@ def populate_step_ballistics(cfg: MotorConfig, step: Step, prev: Step | None) ->
         step.dab_dw_mm = 0.0
         step.dvol_dw_mm2 = 0.0
         step.total_impulse_ns = 0.0
-        step.burn_time_s = step.time_s if step.thrust_kn > cfg.sim.thrust_cutoff_kn else 0.0
+        step.burn_time_s = step.time_s if step.thrust_kn > cfg.fid.solver.thrust_cutoff_kn else 0.0
     else:
         dw = step.web_mm - prev.web_mm
         if dw > 1e-9 and (not step.flag_extinguished):
@@ -514,21 +498,9 @@ def populate_step_ballistics(cfg: MotorConfig, step: Step, prev: Step | None) ->
 
         dt_actual = step.time_s - prev.time_s
         step.total_impulse_ns = prev.total_impulse_ns + 0.5 * (prev.thrust_kn + step.thrust_kn) * 1e3 * dt_actual
-        is_thrusting = (step.thrust_kn > cfg.sim.thrust_cutoff_kn) or (prev.thrust_kn > cfg.sim.thrust_cutoff_kn)
+        is_thrusting = (step.thrust_kn > cfg.fid.solver.thrust_cutoff_kn) or (prev.thrust_kn > cfg.fid.solver.thrust_cutoff_kn)
         step.burn_time_s = step.time_s if is_thrusting else prev.burn_time_s
 
-def initialize_first_step(cfg: MotorConfig, grid: State_Grid) -> Step:
-    """Create and initialize step at t = 0."""
-    step = Step()
-    step.time_s = 0.0
-    step.dt_s = 0.0
-    step.web_mm = 0.0
-    step.pc_pa = cfg.mot.p_amb_pa
-    step.r_throat_mm = cfg.mot.throat_radius_mm
-
-    geom = extract_surface(cfg, grid, 0.0, build_meshes=True)
-    populate_step_geometry(step, geom, prev_extinguished=False)
-    populate_step_ballistics(cfg, step, None)
     return step
 
 def coupled_pressure_erosion_step(
@@ -541,59 +513,59 @@ def coupled_pressure_erosion_step(
 ) -> tuple[float, float, float]:
     """Predictor-corrector update for chamber pressure and throat radius over dt."""
     ab_0_m2 = prev.burning_area_mm2 * 1e-6
-    v_free_0_m3 = max(cfg.mot.chamber_vol_m3 - prev.vol_mm3 * 1e-9, cfg.sim.min_free_vol_m3)
-    at_0_m2 = circle_area_m2(prev.r_throat_mm)
-    at_pred_m2 = circle_area_m2(prev.r_throat_mm + prev.rt_dot_mm_s * dt)
+    v_free_0_m3 = max(cfg.mot.chamber_vol_m3 - prev.vol_mm3 * 1e-9, cfg.fid.solver.min_free_vol_m3)
+    at_0_m2 = prev.throat_area_mm2 * 1e-6
+    at_pred_m2 = np.pi * (((prev.r_throat_mm + prev.rt_dot_mm_s * dt) * 1e-3) ** 2)
 
     pc_pred = integrate_chamber_pressure(
         cfg, prev.pc_pa, dt, ab_0_m2, ab_1_m2, v_free_0_m3, v_free_1_m3, at_0_m2, at_pred_m2,
     )
     rt_dot_pred = srm_erosion_rate_mm_s(cfg, pc_pred) if is_burning_1 else 0.0
     r_new = prev.r_throat_mm + 0.5 * (prev.rt_dot_mm_s + rt_dot_pred) * dt
+    at_new_m2 = np.pi * ((r_new * 1e-3) ** 2)
     pc_new = integrate_chamber_pressure(
-        cfg, prev.pc_pa, dt, ab_0_m2, ab_1_m2, v_free_0_m3, v_free_1_m3, at_0_m2, circle_area_m2(r_new),
+        cfg, prev.pc_pa, dt, ab_0_m2, ab_1_m2, v_free_0_m3, v_free_1_m3, at_0_m2, at_new_m2,
     )
     return pc_new, pc_pred, r_new
 
 def calculate_next_step(cfg: MotorConfig, grid: State_Grid, prev: Step) -> Step | None:
-    """Advance simulation by one time step from prev, returning a newly initialized Step."""
-    t_rem = cfg.sim.t_end - prev.time_s
+    """Advance simulation by one time step from prev, returning a newly finalized Step."""
+    t_rem = cfg.fid.solver.t_end - prev.time_s
     curr = Step()
 
     # Branch 1: Post-burnout or flameout blowdown
     if prev.flag_extinguished:
-        curr.dt_s = min(cfg.sim.dt_max * cfg.sim.blowdown_dt_factor, t_rem)
-        if curr.dt_s <= cfg.sim.time_eps_s:
+        curr.dt_s = min(cfg.fid.solver.dt_max * cfg.fid.solver.blowdown_dt_factor, t_rem)
+        if curr.dt_s <= cfg.fid.solver.time_eps_s:
             return None
 
         curr.time_s = prev.time_s + curr.dt_s
         curr.web_mm = prev.web_mm
         curr.r_throat_mm = prev.r_throat_mm
 
-        v_free_blowdown = max(cfg.mot.chamber_vol_m3 - prev.vol_mm3 * 1e-9, cfg.sim.min_free_vol_m3)
-        at_m2 = circle_area_m2(prev.r_throat_mm)
+        v_free_blowdown = max(cfg.mot.chamber_vol_m3 - prev.vol_mm3 * 1e-9, cfg.fid.solver.min_free_vol_m3)
+        at_m2 = prev.throat_area_mm2 * 1e-6
         curr.pc_pa = integrate_chamber_pressure(
             cfg, prev.pc_pa, curr.dt_s, 0.0, 0.0, v_free_blowdown, v_free_blowdown, at_m2, at_m2,
         )
 
-        curr.flag_extinguished = True
-        curr.vol_mm3 = prev.vol_mm3
-        curr.burning_area_mm2 = 0.0
-        curr.fixed_area_mm2 = prev.fixed_area_mm2
-        curr.web_rem_mm = prev.web_rem_mm
-        curr.burn_mesh = None
-        curr.fixed_mesh = prev.fixed_mesh
-
-        populate_step_ballistics(cfg, curr, prev)
-        return curr
+        prev_geom = {
+            "vol_mm3": prev.vol_mm3,
+            "burning_area_mm2": 0.0,
+            "fixed_area_mm2": prev.fixed_area_mm2,
+            "web_rem_mm": prev.web_rem_mm,
+            "burn_mesh": None,
+            "fixed_mesh": prev.fixed_mesh,
+        }
+        return finalize_step(cfg, curr, prev, prev_geom)
 
     # Branch 2: Active burning step sizing
     pc_eq = estimate_eq_pressure_pa(cfg, prev.kn)
     rb_bound = max(prev.rb_mm_s, prop_burn_rate_m_s(cfg, pc_eq) * 1e3)
-    dt_ign = cfg.sim.dt_ignition_s if prev.pc_pa < cfg.sim.ignition_pc_fraction * pc_eq else cfg.sim.dt_max
-    dt_web = (cfg.sim.dw_max_mm / rb_bound) if rb_bound > 0.0 else dt_ign
-    dt = min(cfg.sim.dt_max, dt_ign, dt_web, t_rem)
-    if dt <= cfg.sim.time_eps_s:
+    dt_ign = cfg.fid.solver.dt_ignition_s if prev.pc_pa < cfg.fid.solver.ignition_pc_fraction * pc_eq else cfg.fid.solver.dt_max
+    dt_web = (cfg.fid.solver.dw_max_mm / rb_bound) if rb_bound > 0.0 else dt_ign
+    dt = min(cfg.fid.solver.dt_max, dt_ign, dt_web, t_rem)
+    if dt <= cfg.fid.solver.time_eps_s:
         return None
 
     # Branch 3: Exact burnout hitting inside this step
@@ -604,9 +576,7 @@ def calculate_next_step(cfg: MotorConfig, grid: State_Grid, prev: Step) -> Step 
         curr.pc_pa, _, curr.r_throat_mm = coupled_pressure_erosion_step(
             cfg, prev, curr.dt_s, 0.0, cfg.mot.chamber_vol_m3, True,
         )
-        populate_step_geometry(curr, None, prev.flag_extinguished)
-        populate_step_ballistics(cfg, curr, prev)
-        return curr
+        return finalize_step(cfg, curr, prev, None)
 
     # Branch 4: Standard coupled burnback step (linear geometry predictor + single marching_cubes corrector)
     curr.dt_s = dt
@@ -617,7 +587,7 @@ def calculate_next_step(cfg: MotorConfig, grid: State_Grid, prev: Step) -> Step 
     vol_pred_mm3 = max(0.0, prev.vol_mm3 + prev.dvol_dw_mm2 * dw_pred)
 
     ab_pred_m2 = ab_pred_mm2 * 1e-6
-    v_pred_m3 = max(cfg.mot.chamber_vol_m3 - vol_pred_mm3 * 1e-9, cfg.sim.min_free_vol_m3)
+    v_pred_m3 = max(cfg.mot.chamber_vol_m3 - vol_pred_mm3 * 1e-9, cfg.fid.solver.min_free_vol_m3)
     burning_pred = ab_pred_m2 > 0.0
 
     curr.pc_pa, pc_pred, curr.r_throat_mm = coupled_pressure_erosion_step(
@@ -627,9 +597,7 @@ def calculate_next_step(cfg: MotorConfig, grid: State_Grid, prev: Step) -> Step 
     curr.web_mm = prev.web_mm + 0.5 * (prev.rb_mm_s + rb_pred) * dt
 
     geom_new = extract_surface(cfg, grid, curr.web_mm, build_meshes=True)
-    populate_step_geometry(curr, geom_new, prev.flag_extinguished)
-    populate_step_ballistics(cfg, curr, prev)
-    return curr
+    return finalize_step(cfg, curr, prev, geom_new)
 
 def solve_burnback(
     cfg: MotorConfig,
@@ -638,10 +606,21 @@ def solve_burnback(
     on_step: Callable[[list[Step], float], None] | None = None,
 ) -> list[Step]:
     """Step through time t = 0..t_end coupling 3D burnback, unsteady Pc, and Pc-coupled throat erosion."""
-    step = initialize_first_step(cfg, grid)
+    geom_0 = extract_surface(cfg, grid, 0.0, build_meshes=True)
+    pc_0 = cfg.mot.p_amb_pa
+    if (not cfg.fid.physics.use_unsteady_pc_ode) and geom_0 is not None:
+        at_0_mm2 = np.pi * (cfg.mot.throat_radius_mm ** 2)
+        pc_0 = estimate_eq_pressure_pa(cfg, geom_0["burning_area_mm2"] / at_0_mm2)
+
+    step = finalize_step(
+        cfg,
+        Step(time_s=0.0, dt_s=0.0, web_mm=0.0, pc_pa=pc_0, r_throat_mm=cfg.mot.throat_radius_mm),
+        None,
+        geom_0,
+    )
     steps = [step]
 
-    while not (step.flag_thrust_ended or np.isclose(step.time_s, cfg.sim.t_end, atol=cfg.sim.time_eps_s)):
+    while not (step.flag_thrust_ended or np.isclose(step.time_s, cfg.fid.solver.t_end, atol=cfg.fid.solver.time_eps_s)):
         next_step = calculate_next_step(cfg, grid, step)
         if next_step is None:
             break
@@ -793,18 +772,6 @@ def console_print_summary(summary: SimSummary | None) -> None:
     )
 
 # --- PyVista Visualization ---
-def ui_update_actors(step: Step, state: dict, burn_actor, fixed_actor) -> None:
-    """Update burning and fixed mesh actors in place for the active time step."""
-    for actor, mesh, is_enabled in (
-        (burn_actor, step.burn_mesh, state["show_burning"]),
-        (fixed_actor, step.fixed_mesh, state["show_fixed"]),
-    ):
-        has_mesh = is_enabled and mesh is not None and mesh.n_points > 0
-        actor.SetVisibility(has_mesh)
-        if has_mesh:
-            actor.mapper.dataset = mesh
-            actor.prop.show_edges = state["show_edges"]
-
 @dataclass
 class MultiChart:
     chart: pv.Chart2D
@@ -866,11 +833,6 @@ def create_multi_chart(
     chart.SetPlotCorner(m2, 1)
     return MultiChart(chart, vline, m1, m2)
 
-def update_multi_chart(dc: MultiChart, x_val: float, y1_val: float, y2_val: float) -> None:
-    dc.vline.update([x_val, x_val], dc.chart.y_range)
-    dc.marker_a.update([x_val], [y1_val])
-    dc.marker_b.update([x_val], [y2_val])
-
 def ui_show_results(steps: list[Step], summary: SimSummary | None) -> None:
     """Display interactive 3D grain and three vertically stacked dual-axis charts in pure PyVista."""
     if not steps or summary is None:
@@ -923,7 +885,16 @@ def ui_show_results(steps: list[Step], summary: SimSummary | None) -> None:
         state["idx"] = int(np.clip(idx, 0, len(steps) - 1))
         s = steps[state["idx"]]
         plotter.subplot(0, 0)
-        ui_update_actors(s, state, burn_actor, fixed_actor)
+
+        for actor, mesh, is_enabled in (
+            (burn_actor, s.burn_mesh, state["show_burning"]),
+            (fixed_actor, s.fixed_mesh, state["show_fixed"]),
+        ):
+            has_mesh = is_enabled and mesh is not None and mesh.n_points > 0
+            actor.SetVisibility(has_mesh)
+            if has_mesh:
+                actor.mapper.dataset = mesh
+                actor.prop.show_edges = state["show_edges"]
 
         pc_mpa_val = s.pc_pa * 1e-6
         at_val = s.throat_area_mm2 / 100.0
@@ -932,9 +903,16 @@ def ui_show_results(steps: list[Step], summary: SimSummary | None) -> None:
             f"F = {s.thrust_kn:.2f} kN | Kn = {s.kn:.0f} | At = {at_val:.2f} cm² | m_prop = {s.m_prop_kg:.2f} kg",
             name="hud", position="upper_left", font_size=10, color="black",
         )
-        update_multi_chart(c1, s.time_s, pc_mpa_val, s.thrust_kn)
-        update_multi_chart(c2, s.time_s, at_val, s.kn)
-        update_multi_chart(c3, s.web_mm, s.burning_area_mm2 / 100.0, s.m_prop_kg)
+
+        for dc, x_val, y1_val, y2_val in (
+            (c1, s.time_s, pc_mpa_val, s.thrust_kn),
+            (c2, s.time_s, at_val, s.kn),
+            (c3, s.web_mm, s.burning_area_mm2 / 100.0, s.m_prop_kg),
+        ):
+            dc.vline.update([x_val, x_val], dc.chart.y_range)
+            dc.marker_a.update([x_val], [y1_val])
+            dc.marker_b.update([x_val], [y2_val])
+
         slider.GetRepresentation().SetValue(state["idx"])
         plotter.render()
 
