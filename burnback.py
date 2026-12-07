@@ -1,15 +1,15 @@
-# DON't DELETE THESE COMMENTS!!!
-# don't float cast unless its absolutely necessary.
+# STANDING ORDERS! DON'T DELETE THESE COMMENTS!
+# don't cast into floats unless its necessary.
 # keep the units consistent throughout the simulation.
 # use lambdas if they are necessary.
 # use a single empty line to separate functions and classes.
+# use trapz instead of trapezoid.
+# don't aggressively split lines into multiple lines. i can read long lines.
 #
 # CLOSE-TERM CHANGES
-# don't calculate remaining time to cutoff. just proceed with dt, stop when it reaches cutoff time. 
-# add cutoff: number of steps.
-# don't calculate running averages. they are just bloat. calculate them once at the end of the simulation.
-# calculate t_burn and t_action after the simulation is complete. don't calculate them during the simulation.
-# in 2D graphs, add a line for F_avg. i want to see it on the same graph as force and pressure. maybe you can use the event marker for this purpose?
+# investigate what is calculated differently in ignition vs main burn.
+# in the graphs, make these full lines instead of dashed: thrust, kn, m_prop
+# log_console_grid_ready(t0, grid) shouldnt use or return t0. t0 should be immutable. 
 #
 # FUTURE CHANGES
 # Split the file into clean modules (config.py, solver.py, viewer.py, maybe more)
@@ -22,8 +22,22 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal
 
-Phase = Literal["INIT", "IGNITION", "MAIN_BURN", "BLOWDOWN", "END_TIME", "END_CUTOFF"]
-TERMINAL_PHASES: tuple[Phase, ...] = ("END_TIME", "END_CUTOFF")
+Phase = Literal[
+    "INIT",
+    "IGNITION",
+    "MAIN_BURN",
+    "BLOWDOWN",
+    "CUTOFF_TIME",
+    "CUTOFF_STEPS",
+    "CUTOFF_THRUST",
+    "CUTOFF_PRESSURE",
+]
+TERMINAL_PHASES: tuple[Phase, ...] = (
+    "CUTOFF_TIME",
+    "CUTOFF_STEPS",
+    "CUTOFF_THRUST",
+    "CUTOFF_PRESSURE",
+)
 
 import numpy as np
 import pyvista as pv
@@ -113,7 +127,7 @@ class Geo_XY_Finocyl:
 class ParaSolver:
     n_voxels: int = 1_000_000
     axial_stretch: float = 2.0
-    dt_min: float = 0.005
+    dt_min: float = 0.01
     dt_max: float = 0.30
     dt_blowdown: float = 0.020
     dw_max_mm: float = 1.5
@@ -125,7 +139,7 @@ class ParaSolver:
     cutoff_time_s:    float = 4.0
     cutoff_pc_ratio:  float = 1.02
     cutoff_thrust_kn: float = 0.1
-
+    cutoff_steps:       int = 200
 
 @dataclass(frozen=True)
 class ParaPhysics:
@@ -164,14 +178,13 @@ class State_Grid:
 
 @dataclass
 class Step:
+    step_no: int = 0
     time_s: float = 0.0
     dt_s: float = 0.0
     web_mm: float = 0.0
     web_rem_mm: float = 0.0
     pc_pa: float = 0.0
     pc_max_pa: float = 0.0
-    pc_impulse_pas: float = 0.0
-    pc_avg_pa: float = 0.0
     r_throat_mm: float = 0.0
     throat_area_mm2: float = 0.0
     burning_area_mm2: float = 0.0
@@ -182,15 +195,19 @@ class Step:
     rt_dot_mm_s: float = 0.0
     thrust_kn: float = 0.0
     thrust_max_kn: float = 0.0
-    thrust_avg_kn: float = 0.0
     mdot_kg_s: float = 0.0
     m_prop_kg: float = 0.0
     total_impulse_ns: float = 0.0
     isp_s: float = 0.0
-    burn_time_s: float = 0.0
     phase: Phase = "INIT"
     burn_mesh: pv.PolyData | None = None
     fixed_mesh: pv.PolyData | None = None
+
+@dataclass(frozen=True)
+class SummarySteps:
+    t_action_s: float = 0.0
+    pc_avg_pa: float = 0.0
+    thrust_avg_kn: float = 0.0
 
 @dataclass
 class EventMarkers:
@@ -483,7 +500,7 @@ def integrate_chamber_pressure(
 
 def initialize_step(cfg: MotorConfig, grid: State_Grid) -> Step:
     """Create and populate the t = 0 INIT step directly."""
-    step = Step(phase="INIT")
+    step = Step(step_no=0, phase="INIT")
     extract_surface(cfg, grid, step, build_meshes=True)
 
     step.r_throat_mm = cfg.mot.throat_radius_mm
@@ -499,26 +516,28 @@ def initialize_step(cfg: MotorConfig, grid: State_Grid) -> Step:
         at_m2, at_m2,
     )
     step.pc_max_pa = step.pc_pa
-    step.pc_avg_pa = step.pc_pa
     step.thrust_kn = ((cfg.mot.cf * step.pc_pa * at_m2) * 1e-3) if step.pc_pa > cfg.mot.p_amb_pa else 0.0
     step.thrust_max_kn = step.thrust_kn
-    step.thrust_avg_kn = step.thrust_kn
     step.rb_mm_s = burn_rate_m_s(cfg, step.pc_pa) * 1e3 if step.phase != "BLOWDOWN" else 0.0
     step.rt_dot_mm_s = throat_erosion_rate_mm_s(cfg, step.pc_pa) if step.phase != "BLOWDOWN" else 0.0
     step.mdot_kg_s = mdot_kg_s(cfg, step.pc_pa, at_m2)
     step.m_prop_kg = cfg.pro.rho_p * (step.vol_mm3 * 1e-9)
 
-    if step.time_s >= cfg.fid.solver.cutoff_time_s - cfg.fid.solver.time_eps_s:
-        step.phase = "END_TIME"
-    elif step.phase == "BLOWDOWN" and step.thrust_kn <= cfg.fid.solver.cutoff_thrust_kn:
-        step.phase = "END_CUTOFF"
+    if step.step_no >= cfg.fid.solver.cutoff_steps:
+        step.phase = "CUTOFF_STEPS"
+    elif step.time_s >= cfg.fid.solver.cutoff_time_s - cfg.fid.solver.time_eps_s:
+        step.phase = "CUTOFF_TIME"
+    elif step.phase == "BLOWDOWN":
+        if step.thrust_kn <= cfg.fid.solver.cutoff_thrust_kn:
+            step.phase = "CUTOFF_THRUST"
+        elif step.pc_pa <= cfg.mot.p_amb_pa * cfg.fid.solver.cutoff_pc_ratio:
+            step.phase = "CUTOFF_PRESSURE"
     return step
 
 def calculate_next_step(cfg: MotorConfig, grid: State_Grid, prev: Step, m_prop_0_kg: float) -> Step:
     """Create a Step, populate state chronologically based on active phase, and assign next phase."""
     active_phase: Phase = "IGNITION" if prev.phase == "INIT" else prev.phase
-    step = Step(phase=active_phase)
-    t_rem = cfg.fid.solver.cutoff_time_s - prev.time_s
+    step = Step(step_no=prev.step_no + 1, phase=active_phase)
 
     # 1. Step size dt selection by active phase
     if active_phase == "IGNITION":
@@ -532,7 +551,7 @@ def calculate_next_step(cfg: MotorConfig, grid: State_Grid, prev: Step, m_prop_0
 
     if active_phase in ("IGNITION", "MAIN_BURN") and prev.rb_mm_s > 0.0 and prev.web_rem_mm <= prev.rb_mm_s * dt:
         dt = prev.web_rem_mm / prev.rb_mm_s
-    step.dt_s = min(dt, t_rem)
+    step.dt_s = dt
     step.time_s = prev.time_s + step.dt_s
 
     # 2. Web advance & 3D geometry extraction
@@ -572,14 +591,8 @@ def calculate_next_step(cfg: MotorConfig, grid: State_Grid, prev: Step, m_prop_0
     step.m_prop_kg = cfg.pro.rho_p * (step.vol_mm3 * 1e-9)
 
     step.total_impulse_ns = prev.total_impulse_ns + 0.5 * (prev.thrust_kn + step.thrust_kn) * 1e3 * step.dt_s
-    is_thrusting = (step.thrust_kn > cfg.fid.solver.cutoff_thrust_kn) or (prev.thrust_kn > cfg.fid.solver.cutoff_thrust_kn)
-    step.burn_time_s = step.time_s if is_thrusting else prev.burn_time_s
-
     step.pc_max_pa = max(prev.pc_max_pa, step.pc_pa)
-    step.pc_impulse_pas = prev.pc_impulse_pas + 0.5 * (prev.pc_pa + step.pc_pa) * step.dt_s
-    step.pc_avg_pa = (step.pc_impulse_pas / step.burn_time_s) if step.burn_time_s > 0.0 else step.pc_pa
     step.thrust_max_kn = max(prev.thrust_max_kn, step.thrust_kn)
-    step.thrust_avg_kn = ((step.total_impulse_ns * 1e-3) / step.burn_time_s) if step.burn_time_s > 0.0 else step.thrust_kn
 
     m_consumed_kg = (m_prop_0_kg - step.m_prop_kg) if m_prop_0_kg > 0.0 else 0.0
     step.isp_s = (step.total_impulse_ns / (m_consumed_kg * 9.80665)) if m_consumed_kg > 1e-9 else 0.0
@@ -588,13 +601,15 @@ def calculate_next_step(cfg: MotorConfig, grid: State_Grid, prev: Step, m_prop_0
     if step.phase == "IGNITION" and step.pc_pa >= cfg.fid.solver.ignition_pc_fraction * estimate_eq_pressure_pa(cfg, step.kn):
         step.phase = "MAIN_BURN"
 
-    if step.time_s >= cfg.fid.solver.cutoff_time_s - cfg.fid.solver.time_eps_s:
-        step.phase = "END_TIME"
-    elif step.phase == "BLOWDOWN" and (
-        step.thrust_kn <= cfg.fid.solver.cutoff_thrust_kn
-        or step.pc_pa <= cfg.mot.p_amb_pa * cfg.fid.solver.cutoff_pc_ratio
-    ):
-        step.phase = "END_CUTOFF"
+    if step.step_no >= cfg.fid.solver.cutoff_steps:
+        step.phase = "CUTOFF_STEPS"
+    elif step.time_s >= cfg.fid.solver.cutoff_time_s - cfg.fid.solver.time_eps_s:
+        step.phase = "CUTOFF_TIME"
+    elif step.phase == "BLOWDOWN":
+        if step.thrust_kn <= cfg.fid.solver.cutoff_thrust_kn:
+            step.phase = "CUTOFF_THRUST"
+        elif step.pc_pa <= cfg.mot.p_amb_pa * cfg.fid.solver.cutoff_pc_ratio:
+            step.phase = "CUTOFF_PRESSURE"
 
     return step
 
@@ -616,8 +631,57 @@ def solve_burnback(
 
     return steps
 
+def summarize_steps(steps: list[Step]) -> SummarySteps:
+    """Compute post-simulation action time (10% peak thrust threshold) and action-time averages."""
+    if len(steps) < 2:
+        pc0 = steps[0].pc_pa if steps else 0.0
+        f0 = steps[0].thrust_kn if steps else 0.0
+        return SummarySteps(t_action_s=0.0, pc_avg_pa=pc0, thrust_avg_kn=f0)
+
+    times = np.array([s.time_s for s in steps])
+    pcs = np.array([s.pc_pa for s in steps])
+    thrusts = np.array([s.thrust_kn for s in steps])
+
+    f_thresh = 0.10 * steps[-1].thrust_max_kn
+    active_idx = np.flatnonzero(thrusts >= f_thresh)
+    if len(active_idx) < 2 or f_thresh <= 0.0:
+        t_action = times[-1] - times[0]
+        if t_action <= 0.0:
+            return SummarySteps(t_action_s=0.0, pc_avg_pa=pcs[-1], thrust_avg_kn=thrusts[-1])
+        pc_avg = float(np.trapz(pcs, times) / t_action)
+        f_avg = float(np.trapz(thrusts, times) / t_action)
+        return SummarySteps(t_action_s=float(t_action), pc_avg_pa=pc_avg, thrust_avg_kn=f_avg)
+
+    i0 = int(active_idx[0])
+    i1 = int(active_idx[-1])
+
+    t_start = times[i0]
+    if i0 > 0 and thrusts[i0] > thrusts[i0 - 1]:
+        frac = (f_thresh - thrusts[i0 - 1]) / (thrusts[i0] - thrusts[i0 - 1])
+        t_start = times[i0 - 1] + frac * (times[i0] - times[i0 - 1])
+
+    t_end = times[i1]
+    if i1 < len(steps) - 1 and thrusts[i1] > thrusts[i1 + 1]:
+        frac = (thrusts[i1] - f_thresh) / (thrusts[i1] - thrusts[i1 + 1])
+        t_end = times[i1] + frac * (times[i1 + 1] - times[i1])
+
+    t_action = float(t_end - t_start)
+    if t_action <= 0.0:
+        return SummarySteps(t_action_s=0.0, pc_avg_pa=float(pcs[i0]), thrust_avg_kn=float(thrusts[i0]))
+
+    pc_start = float(np.interp(t_start, times, pcs))
+    pc_end = float(np.interp(t_end, times, pcs))
+    mask_mid = (times > t_start) & (times < t_end)
+    t_win = np.concatenate(([t_start], times[mask_mid], [t_end]))
+    pc_win = np.concatenate(([pc_start], pcs[mask_mid], [pc_end]))
+    f_win = np.concatenate(([f_thresh], thrusts[mask_mid], [f_thresh]))
+
+    pc_avg = float(np.trapz(pc_win, t_win) / t_action)
+    f_avg = float(np.trapz(f_win, t_win) / t_action)
+    return SummarySteps(t_action_s=t_action, pc_avg_pa=pc_avg, thrust_avg_kn=f_avg)
+
 # --- Console Reporting & Event Markers ---
-def console_log_grid_ready(t0: float, grid: State_Grid) -> float:
+def log_console_grid_ready(t0: float, grid: State_Grid) -> float:
     dt_init = time.perf_counter() - t0
     dx, dy, dz = grid.spacing
     nx, ny, nz = grid.phi_burn_initial.shape
@@ -629,30 +693,38 @@ def console_log_grid_ready(t0: float, grid: State_Grid) -> float:
 
 def log_console_step(steps: list[Step], t0: float) -> None:
     step = steps[-1]
-    step_no = len(steps) - 1
     header1 = (
-        f"{'No':>4} {'Elap':>6} {'t':>6} {'t_brn':>6} {'dt':>6} {'w':>6} {'Rt':>6} "
-        f"{'Pc':>7} {'Pc_max':>7} {'Pc_avg':>7} {'F':>6} {'F_max':>6} {'F_avg':>6} "
-        f"{'Itot':>7} {'Isp':>6} {'m_prop':>7} {'Ab':>7} {'Kn':>6} {'PHASE':<10}"
+        f"{'No':>4} {'Elap':>6} {'t':>6} {'dt':>6} {'w':>6} {'Rt':>6} "
+        f"{'Pc':>7} {'F':>6} {'Itot':>7} {'Isp':>6} {'m_prop':>7} {'Ab':>7} {'Kn':>6} {'PHASE':<15}"
     )
     header2 = (
-        f"{'[-]':>4} {'[s]':>6} {'[s]':>6} {'[s]':>6} {'[s]':>6} {'[mm]':>6} {'[mm]':>6} "
-        f"{'[bar]':>7} {'[bar]':>7} {'[bar]':>7} {'[kN]':>6} {'[kN]':>6} {'[kN]':>6} "
-        f"{'[kN·s]':>7} {'[s]':>6} {'[kg]':>7} {'[mm2]':>7} {'[-]':>6} {'[-]':<10}"
+        f"{'[-]':>4} {'[s]':>6} {'[s]':>6} {'[s]':>6} {'[mm]':>6} {'[mm]':>6} "
+        f"{'[bar]':>7} {'[kN]':>6} {'[kN·s]':>7} {'[s]':>6} {'[kg]':>7} {'[mm2]':>7} {'[-]':>6} {'[-]':<15}"
     )
     row = (
-        f"{step_no:4d} {time.perf_counter() - t0:6.3f} {step.time_s:6.3f} {step.burn_time_s:6.3f} {step.dt_s:6.3f} "
+        f"{step.step_no:4d} {time.perf_counter() - t0:6.3f} {step.time_s:6.3f} {step.dt_s:6.3f} "
         f"{step.web_mm:6.2f} {step.r_throat_mm:6.2f} {step.pc_pa * 1e-5:7.2f} "
-        f"{step.pc_max_pa * 1e-5:7.2f} {step.pc_avg_pa * 1e-5:7.2f} {step.thrust_kn:6.2f} "
-        f"{step.thrust_max_kn:6.2f} {step.thrust_avg_kn:6.2f} {step.total_impulse_ns * 1e-3:7.2f} "
+        f"{step.thrust_kn:6.2f} {step.total_impulse_ns * 1e-3:7.2f} "
         f"{step.isp_s:6.1f} {step.m_prop_kg:7.3f} {step.burning_area_mm2:7.0f} {step.kn:6.1f} "
-        f"{step.phase:<10}"
+        f"{step.phase:<15}"
     )
 
-    if step_no == 0:
+    if step.step_no == 0:
         print(f"{header1}\n{header2}\n{row}\n{header2}\n{header1}", flush=True)
     else:
         print(f"\033[2F\033[K{row}\n\033[K{header2}\n\033[K{header1}", flush=True)
+
+def log_console_step_summary(steps: list[Step], summary: SummarySteps) -> None:
+    if not steps:
+        return
+    last = steps[-1]
+    print(
+        f"\n[SUMMARY] t_action = {summary.t_action_s:.3f} s | "
+        f"Pc_max = {last.pc_max_pa * 1e-5:.2f} bar | Pc_avg = {summary.pc_avg_pa * 1e-5:.2f} bar | "
+        f"F_max = {last.thrust_max_kn:.2f} kN | F_avg = {summary.thrust_avg_kn:.2f} kN | "
+        f"Itot = {last.total_impulse_ns * 1e-3:.2f} kN·s | Isp = {last.isp_s:.1f} s\n",
+        flush=True,
+    )
 
 def compute_event_markers(steps: list[Step]) -> EventMarkers:
     """Identify key ballistic and geometric transition markers for the 2D charts."""
@@ -719,6 +791,7 @@ def create_multi_chart(
     y2_color: str = "royalblue",
     event_markers: tuple = (),
     point_markers: tuple = (),
+    hline_markers: tuple = (),
 ) -> MultiChart:
     chart = pv.Chart2D()
     chart.title, chart.x_label, chart.y_label, chart.grid = title, x_label, y1_label, True
@@ -745,10 +818,16 @@ def create_multi_chart(
     right_axis.SetTitle(y2_label)
     right_axis.SetRange(0.0, y2_max)
     right_axis.SetBehavior(1)
+    right_axis.SetGridVisible(False)
 
     for x_ev, ev_label, ev_color in event_markers:
         if 0.0 < x_ev <= x_max:
             chart.line([x_ev, x_ev], [0.0, y1_max], color=ev_color, width=1.6, style=":", label=ev_label)
+
+    for y_val, h_label, h_color, on_right in hline_markers:
+        h_line = chart.line([0.0, x_max], [y_val, y_val], color=h_color, width=1.6, style="-.", label=h_label)
+        if on_right:
+            chart.SetPlotCorner(h_line, 1)
 
     for px, py, pt_label, pt_color, on_right in point_markers:
         pt = chart.scatter([px], [py], color=pt_color, size=11, style="d", label=pt_label)
@@ -761,7 +840,7 @@ def create_multi_chart(
     chart.SetPlotCorner(m2, 1)
     return MultiChart(chart, vline, m1, m2)
 
-def ui_show_results(steps: list[Step], markers: EventMarkers) -> None:
+def ui_show_results(steps: list[Step], summary: SummarySteps, markers: EventMarkers) -> None:
     """Display interactive 3D grain and three vertically stacked dual-axis charts in pure PyVista."""
     if not steps:
         return
@@ -780,10 +859,11 @@ def ui_show_results(steps: list[Step], markers: EventMarkers) -> None:
     plotter.set_background("white")
 
     plotter.subplot(0, 1)
+    c1_hlines = ((summary.thrust_avg_kn, f"F_avg ({summary.thrust_avg_kn:.2f} kN)", "steelblue", True),)
     c1 = create_multi_chart(
         times, pc_mpa, thrust_kn, "Chamber Pressure Pc(t) & Thrust F(t)",
         "Time [s]", "Pc [MPa]", "Thrust F [kN]", "darkorange", "royalblue",
-        markers.time_events, markers.c1_points,
+        markers.time_events, markers.c1_points, c1_hlines,
     )
     plotter.add_chart(c1.chart)
 
@@ -870,11 +950,13 @@ def main() -> None:
 
     t0 = time.perf_counter()
     grid = build_state_grid(cfg)
-    t0 = console_log_grid_ready(t0, grid)
+    t0 = log_console_grid_ready(t0, grid)
 
     steps = solve_burnback(cfg, grid, t0, on_step=log_console_step)
+    summary = summarize_steps(steps)
+    log_console_step_summary(steps, summary)
     markers = compute_event_markers(steps)
-    ui_show_results(steps, markers)
+    ui_show_results(steps, summary, markers)
 
 if __name__ == "__main__":
     main()
