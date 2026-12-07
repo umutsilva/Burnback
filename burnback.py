@@ -107,7 +107,7 @@ class Geo_XY_Finocyl:
 # --- Fidelity & Execution Settings ---
 @dataclass(frozen=True)
 class ParaSolver:
-    n_voxels: int = 2_000_000
+    n_voxels: int = 1_000_000
     axial_stretch: float = 2.0
     dt_min: float = 0.005
     dt_max: float = 0.30
@@ -150,7 +150,6 @@ class MotorConfig:
 
 @dataclass(frozen=True)
 class State_Grid:
-    axes: tuple[np.ndarray, np.ndarray, np.ndarray]
     spacing: tuple[float, float, float]
     origin: np.ndarray
     phi_envelope: np.ndarray
@@ -342,7 +341,6 @@ def build_state_grid(cfg: MotorConfig) -> State_Grid:
     phi_burn_initial = (1.0 - blend) * phi_burn_initial + blend * phi_fmm
 
     return State_Grid(
-        axes=(x, y, z),
         spacing=spacing,
         origin=np.array([x[0], y[0], z[0]]),
         phi_envelope=phi_envelope,
