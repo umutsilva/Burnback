@@ -1,4 +1,6 @@
-# STANDING ORDERS! DON'T DELETE THESE COMMENTS!
+# AI, here is you mission. read this code. don't follow up or give me code unless i ask for it.
+# STANDING ORDERS. 
+# don't delete these comments.
 # don't cast into floats unless its necessary.
 # keep the units consistent throughout the simulation.
 # use lambdas if they are necessary.
@@ -6,12 +8,11 @@
 # use trapz instead of trapezoid.
 # don't aggressively split lines into multiple lines. i can read long lines.
 #
-# CLOSE-TERM CHANGES
-# investigate what is calculated differently in ignition vs main burn.
-# in the graphs, make these full lines instead of dashed: thrust, kn, m_prop
-# log_console_grid_ready(t0, grid) shouldnt use or return t0. t0 should be immutable. 
+# CLOSE-TERM CHANGES:
+# plot real thrust and pc data too.
 #
-# FUTURE CHANGES
+# FUTURE CHANGES:
+# Parse grain geometry from an indexed declarative ASCII DSL text file (point, line, polyline, sphere, torus with solid/void/inhibitor roles) into MotorConfig.
 # Split the file into clean modules (config.py, solver.py, viewer.py, maybe more)
 # Add TOML configuration loading/saving for initial and current design (initial.toml / current.toml)
 # Add 1D erosive burning to ParaPhysics
@@ -129,7 +130,7 @@ class ParaSolver:
     axial_stretch: float = 2.0
     dt_min: float = 0.01
     dt_max: float = 0.30
-    dt_blowdown: float = 0.020
+    dt_blowdown: float = 0.01
     dw_max_mm: float = 1.5
     ignition_pc_fraction: float = 0.90
     min_free_vol_m3: float = 1e-6
@@ -681,15 +682,13 @@ def summarize_steps(steps: list[Step]) -> SummarySteps:
     return SummarySteps(t_action_s=t_action, pc_avg_pa=pc_avg, thrust_avg_kn=f_avg)
 
 # --- Console Reporting & Event Markers ---
-def log_console_grid_ready(t0: float, grid: State_Grid) -> float:
-    dt_init = time.perf_counter() - t0
+def log_console_grid_ready(dt_init: float, grid: State_Grid) -> None:
     dx, dy, dz = grid.spacing
     nx, ny, nz = grid.phi_burn_initial.shape
     print(
         f"\n[GRID] {nx} x {ny} x {nz} = {nx*ny*nz} voxels (dx={dx:.2f}, dy={dy:.2f}, dz={dz:.2f} mm) "
         f"initialized in {dt_init:.2f} s\n"
     )
-    return time.perf_counter()
 
 def log_console_step(steps: list[Step], t0: float) -> None:
     step = steps[-1]
@@ -809,7 +808,7 @@ def create_multi_chart(
     chart.line(x_vals, y1_vals, color=y1_color, width=2.5, label=y1_label)
     chart.scatter(x_vals, y1_vals, color=y1_color, size=5, style="o")
 
-    p2_line = chart.line(x_vals, y2_vals, color=y2_color, width=2.2, style="--", label=y2_label)
+    p2_line = chart.line(x_vals, y2_vals, color=y2_color, width=2.2, style="-", label=y2_label)
     p2_scat = chart.scatter(x_vals, y2_vals, color=y2_color, size=5, style="o")
     chart.SetPlotCorner(p2_line, 1)
     chart.SetPlotCorner(p2_scat, 1)
@@ -950,7 +949,7 @@ def main() -> None:
 
     t0 = time.perf_counter()
     grid = build_state_grid(cfg)
-    t0 = log_console_grid_ready(t0, grid)
+    log_console_grid_ready(time.perf_counter() - t0, grid)
 
     steps = solve_burnback(cfg, grid, t0, on_step=log_console_step)
     summary = summarize_steps(steps)
