@@ -128,12 +128,12 @@ class Geo_XY_Finocyl:
 # --- Fidelity & Execution Settings ---
 @dataclass(frozen=True)
 class ParaSolver:
-    n_voxels: int = 1_000_000
+    n_voxels: int = 500_000
     axial_stretch: float = 2.0
     dt_min: float = 0.01
     dt_max: float = 0.30
     dt_blowdown: float = 0.01
-    dw_max_mm: float = 1.5
+    dw_max_mm: float = 1.0
     ignition_pc_fraction: float = 0.90
     min_free_vol_m3: float = 1e-6
     time_eps_s: float = 1e-9
@@ -741,17 +741,11 @@ def compute_event_markers(steps: list[Step]) -> EventMarkers:
 
     idx_meop = int(np.argmax(pc_mpa))
     idx_fmax = int(np.argmax(thrust_kn))
-    markers.pc_points = ((times[idx_meop], pc_mpa[idx_meop], f"MEOP ({pc_mpa[idx_meop]:.2f} MPa)", "crimson"),)
-    markers.f_points = ((times[idx_fmax], thrust_kn[idx_fmax], f"F_max ({thrust_kn[idx_fmax]:.2f} kN)", "navy"),)
+    markers.pc_points = ((times[idx_meop], pc_mpa[idx_meop], f"MEOP ({pc_mpa[idx_meop]:.2f} MPa)", "dimgray"),)
+    markers.f_points = ((times[idx_fmax], thrust_kn[idx_fmax], f"F_max ({thrust_kn[idx_fmax]:.2f} kN)", "dimgray"),)
 
-    time_events = []
-    ign_end = next((s.time_s for s in steps if s.phase == "MAIN_BURN"), None)
-    if ign_end is not None:
-        time_events.append((ign_end, f"Ignition End ({ign_end:.2f} s)", "darkgreen"))
     burnout_t = next((s.time_s for s in steps if s.phase == "BLOWDOWN"), None)
-    if burnout_t is not None:
-        time_events.append((burnout_t, f"Burnout ({burnout_t:.2f} s)", "black"))
-    markers.time_events = tuple(time_events)
+    markers.time_events = ((burnout_t, f"Burnout ({burnout_t:.2f} s)", "gray"),) if burnout_t is not None else ()
 
     if len(fixed_areas) > 1:
         f0 = fixed_areas.item(0)
@@ -762,15 +756,18 @@ def compute_event_markers(steps: list[Step]) -> EventMarkers:
 
     return markers
 
+
 # --- PyVista Visualization ---
 @dataclass(frozen=True)
 class ReferenceData:
+    label: str
+    color: str
     time_s: np.ndarray
     thrust_kn: np.ndarray
     pc_mpa: np.ndarray
 
-def load_reference_data(path: str = "reference-408.txt", force_scale: float = 1e-3, pc_scale: float = 1e-1, skiprows: int = 1) -> ReferenceData | None:
-    """Load test-stand time [s], force [N -> kN], and chamber pressure [bar -> MPa]."""
+def load_reference_data(path: str, label: str, color: str, force_scale: float = 1e-3, pc_scale: float = 1e-1, skiprows: int = 1, pc_align_mpa: float = 0.3) -> ReferenceData | None:
+    """Load test-stand time [s], force [N -> kN], and chamber pressure [bar -> MPa], aligned to Pc threshold."""
     try:
         raw = np.loadtxt(path, comments="#", usecols=(0, 1, 3), skiprows=skiprows)
     except OSError:
@@ -778,7 +775,31 @@ def load_reference_data(path: str = "reference-408.txt", force_scale: float = 1e
     if raw.size == 0:
         return None
     raw = np.atleast_2d(raw)
-    return ReferenceData(time_s=raw[:, 0], thrust_kn=raw[:, 1] * force_scale, pc_mpa=raw[:, 2] * pc_scale)
+    time_s, thrust_kn, pc_mpa = raw[:, 0], raw[:, 1] * force_scale, raw[:, 2] * pc_scale
+    idx = np.flatnonzero(pc_mpa >= pc_align_mpa)
+    if len(idx) > 0:
+        keep = slice(int(idx[0]), None)
+        time_s = time_s[keep] - time_s[idx[0]]
+        thrust_kn, pc_mpa = thrust_kn[keep], pc_mpa[keep]
+    return ReferenceData(label=label, color=color, time_s=time_s, thrust_kn=thrust_kn, pc_mpa=pc_mpa)
+
+@dataclass(frozen=True)
+class AreaReferenceData:
+    label: str
+    color: str
+    web_mm: np.ndarray
+    area_cm2: np.ndarray
+
+def load_area_reference_data(path: str, label: str, color: str, area_scale: float = 1e-2, skiprows: int = 1) -> AreaReferenceData | None:
+    """Load reference web [mm] and burning area [mm^2 -> cm^2] with no alignment."""
+    try:
+        raw = np.loadtxt(path, comments="#", usecols=(0, 1), skiprows=skiprows)
+    except OSError:
+        return None
+    if raw.size == 0:
+        return None
+    raw = np.atleast_2d(raw)
+    return AreaReferenceData(label=label, color=color, web_mm=raw[:, 0], area_cm2=raw[:, 1] * area_scale)
 
 @dataclass
 class LineChart:
@@ -834,7 +855,7 @@ def create_line_chart(
     marker = chart.scatter([x0], [y0], color=y_color, size=12, style="o")
     return LineChart(chart, vline, marker)
 
-def ui_show_results(steps: list[Step], summary: SummarySteps, markers: EventMarkers, ref: ReferenceData | None = None) -> None:
+def ui_show_results(steps: list[Step], summary: SummarySteps, markers: EventMarkers, refs: tuple[ReferenceData, ...] = (), ab_refs: tuple[AreaReferenceData, ...] = ()) -> None:
     """Display interactive 3D grain and three vertically stacked charts in pure PyVista."""
     if not steps:
         return
@@ -849,20 +870,21 @@ def ui_show_results(steps: list[Step], summary: SummarySteps, markers: EventMark
     plotter = pv.Plotter(shape=(3, 2), groups=[(list(range(3)), 0), (0, 1), (1, 1), (2, 1)], window_size=(win_w, win_h))
     plotter.set_background("white")
 
-    pc_overlays = ((ref.time_s, ref.pc_mpa, "Reference Pc [MPa]", "green", "-"),) if ref is not None else ()
-    f_overlays = ((ref.time_s, ref.thrust_kn, "Reference F [kN]", "green", "-"),) if ref is not None else ()
+    pc_overlays = tuple((r.time_s, r.pc_mpa, f"{r.label} Pc [MPa]", r.color, "-") for r in refs)
+    f_overlays = tuple((r.time_s, r.thrust_kn, f"{r.label} F [kN]", r.color, "-") for r in refs)
+    ab_overlays = tuple((r.web_mm, r.area_cm2, f"{r.label} Ab [cm²]", r.color, "-") for r in ab_refs)
 
     plotter.subplot(0, 1)
     c1 = create_line_chart(times, pc_mpa, "Chamber Pressure Pc(t)", "Time [s]", "Pc [MPa]", "darkorange", pc_overlays, markers.time_events, markers.pc_points)
     plotter.add_chart(c1.chart)
 
     plotter.subplot(1, 1)
-    c2_hlines = ((summary.thrust_avg_kn, f"F_avg ({summary.thrust_avg_kn:.2f} kN)", "steelblue"),)
-    c2 = create_line_chart(times, thrust_kn, "Thrust F(t)", "Time [s]", "Thrust F [kN]", "royalblue", f_overlays, markers.time_events, markers.f_points, c2_hlines)
+    c2_hlines = ((summary.thrust_avg_kn, f"F_avg ({summary.thrust_avg_kn:.2f} kN)", "slategray"),)
+    c2 = create_line_chart(times, thrust_kn, "Thrust F(t)", "Time [s]", "Thrust F [kN]", "darkorange", f_overlays, markers.time_events, markers.f_points, c2_hlines)
     plotter.add_chart(c2.chart)
 
     plotter.subplot(2, 1)
-    c3 = create_line_chart(webs_mm, areas_cm2, "Burning Area Ab(w)", "Web Burned [mm]", "Area Ab [cm²]", "seagreen", (), markers.web_events)
+    c3 = create_line_chart(webs_mm, areas_cm2, "Burning Area Ab(w)", "Web Burned [mm]", "Area Ab [cm²]", "darkorange", ab_overlays, markers.web_events)
     plotter.add_chart(c3.chart)
 
     plotter.subplot(0, 0)
@@ -937,8 +959,10 @@ def main() -> None:
     summary = summarize_steps(steps)
     log_console_step_summary(steps, summary)
     markers = compute_event_markers(steps)
-    ref = load_reference_data()
-    ui_show_results(steps, summary, markers, ref)
+    refs = tuple(r for r in (load_reference_data("reference-408.txt", "Ref 408", "forestgreen"), load_reference_data("reference-407.txt", "Ref 407", "mediumseagreen")) if r is not None)
+    ab_refs = tuple(r for r in (load_area_reference_data("garez ref web ab 3d.txt", "Garez 3D", "forestgreen"),) if r is not None)
+    ui_show_results(steps, summary, markers, refs, ab_refs)
+
 
 if __name__ == "__main__":
     main()
