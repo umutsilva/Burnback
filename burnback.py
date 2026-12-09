@@ -1,5 +1,6 @@
-# AI, here is you mission. read this code. don't follow up or give me code unless i ask for it.
-# STANDING ORDERS. 
+# AI, here is you mission. read this code. don't follow up with questions or give me code unless i ask for it.
+#
+# STANDING ORDERS: 
 # don't delete these comments.
 # don't cast into floats unless its necessary.
 # keep the units consistent throughout the simulation.
@@ -9,12 +10,13 @@
 # don't aggressively split lines into multiple lines. i can read long lines.
 #
 # CLOSE-TERM CHANGES:
-# plot real thrust and pc data too.
+# reference thrust and pressure data is in the file "reference-408.txt". 
+# first column is time in seconds, 2nd is force, 4th column is chamber pressure.
+# plot the reference data and the simulation results on the same plot for comparison. reference data should be green.
 #
 # FUTURE CHANGES:
-# Parse grain geometry from an indexed declarative ASCII DSL text file (point, line, polyline, sphere, torus with solid/void/inhibitor roles) into MotorConfig.
+# Parse grain geometry from an indexed declarative ASCII DSL text file (point, line, polyline, sphere, torus. solid/void/inhibitor roles) into MotorConfig.
 # Split the file into clean modules (config.py, solver.py, viewer.py, maybe more)
-# Add TOML configuration loading/saving for initial and current design (initial.toml / current.toml)
 # Add 1D erosive burning to ParaPhysics
 # enable parametric optimization runs. how to input geometry? maybe a separate file with a function that returns a MotorConfig object. maybe a separate file for each geometry type. maybe a single file with multiple functions for each geometry type.
 
@@ -213,8 +215,8 @@ class SummarySteps:
 @dataclass
 class EventMarkers:
     time_events: tuple = ()
-    c1_points:   tuple = ()
-    c2_points:   tuple = ()
+    pc_points:   tuple = ()
+    f_points:    tuple = ()
     web_events:  tuple = ()
 
 # --- Physics & Math Helpers ---
@@ -735,15 +737,12 @@ def compute_event_markers(steps: list[Step]) -> EventMarkers:
     pc_mpa = np.array([s.pc_pa * 1e-6 for s in steps])
     thrust_kn = np.array([s.thrust_kn for s in steps])
     webs_mm = np.array([s.web_mm for s in steps])
-    kns = np.array([s.kn for s in steps])
     fixed_areas = np.array([s.fixed_area_mm2 for s in steps])
 
     idx_meop = int(np.argmax(pc_mpa))
     idx_fmax = int(np.argmax(thrust_kn))
-    markers.c1_points = (
-        (times[idx_meop], pc_mpa[idx_meop], f"MEOP ({pc_mpa[idx_meop]:.2f} MPa)", "crimson", False),
-        (times[idx_fmax], thrust_kn[idx_fmax], f"F_max ({thrust_kn[idx_fmax]:.2f} kN)", "navy", True),
-    )
+    markers.pc_points = ((times[idx_meop], pc_mpa[idx_meop], f"MEOP ({pc_mpa[idx_meop]:.2f} MPa)", "crimson"),)
+    markers.f_points = ((times[idx_fmax], thrust_kn[idx_fmax], f"F_max ({thrust_kn[idx_fmax]:.2f} kN)", "navy"),)
 
     time_events = []
     ign_end = next((s.time_s for s in steps if s.phase == "MAIN_BURN"), None)
@@ -753,13 +752,6 @@ def compute_event_markers(steps: list[Step]) -> EventMarkers:
     if burnout_t is not None:
         time_events.append((burnout_t, f"Burnout ({burnout_t:.2f} s)", "black"))
     markers.time_events = tuple(time_events)
-
-    idx_kn_max = int(np.argmax(kns))
-    t0, kn0 = times.item(0), kns.item(0)
-    markers.c2_points = (
-        (t0, kn0, f"Kn_init ({kn0:.0f})", "teal", True),
-        (times[idx_kn_max], kns[idx_kn_max], f"Kn_max ({kns[idx_kn_max]:.0f})", "crimson", True),
-    )
 
     if len(fixed_areas) > 1:
         f0 = fixed_areas.item(0)
@@ -771,115 +763,106 @@ def compute_event_markers(steps: list[Step]) -> EventMarkers:
     return markers
 
 # --- PyVista Visualization ---
+@dataclass(frozen=True)
+class ReferenceData:
+    time_s: np.ndarray
+    thrust_kn: np.ndarray
+    pc_mpa: np.ndarray
+
+def load_reference_data(path: str = "reference-408.txt", force_scale: float = 1e-3, pc_scale: float = 1e-1, skiprows: int = 1) -> ReferenceData | None:
+    """Load test-stand time [s], force [N -> kN], and chamber pressure [bar -> MPa]."""
+    try:
+        raw = np.loadtxt(path, comments="#", usecols=(0, 1, 3), skiprows=skiprows)
+    except OSError:
+        return None
+    if raw.size == 0:
+        return None
+    raw = np.atleast_2d(raw)
+    return ReferenceData(time_s=raw[:, 0], thrust_kn=raw[:, 1] * force_scale, pc_mpa=raw[:, 2] * pc_scale)
+
 @dataclass
-class MultiChart:
+class LineChart:
     chart: pv.Chart2D
     vline: object
-    marker_a: object
-    marker_b: object
+    marker: object
 
-def create_multi_chart(
+def create_line_chart(
     x_vals: np.ndarray,
-    y1_vals: np.ndarray,
-    y2_vals: np.ndarray,
+    y_vals: np.ndarray,
     title: str,
     x_label: str,
-    y1_label: str,
-    y2_label: str,
-    y1_color: str = "darkorange",
-    y2_color: str = "royalblue",
+    y_label: str,
+    y_color: str = "darkorange",
+    overlays: tuple = (),
     event_markers: tuple = (),
     point_markers: tuple = (),
     hline_markers: tuple = (),
-) -> MultiChart:
+) -> LineChart:
     chart = pv.Chart2D()
-    chart.title, chart.x_label, chart.y_label, chart.grid = title, x_label, y1_label, True
+    chart.title, chart.x_label, chart.y_label, chart.grid = title, x_label, y_label, True
 
     x0 = x_vals.item(0) if len(x_vals) > 0 else 0.0
-    y1_0 = y1_vals.item(0) if len(y1_vals) > 0 else 0.0
-    y2_0 = y2_vals.item(0) if len(y2_vals) > 0 else 0.0
+    y0 = y_vals.item(0) if len(y_vals) > 0 else 0.0
 
-    x_max = x_vals[-1] if len(x_vals) > 0 and x_vals[-1] > 0 else 1.0
-    y1_max = max(np.max(y1_vals) * 1.15, 1e-3)
-    y2_max = max(np.max(y2_vals) * 1.15, 1e-3)
+    x_candidates = [x_vals[-1]] if len(x_vals) > 0 else []
+    x_candidates.extend(ox[-1] for ox, _, _, _, _ in overlays if len(ox) > 0)
+    x_max = max([v for v in x_candidates if v > 0], default=1.0)
+
+    y_candidates = [np.max(y_vals)] if len(y_vals) > 0 else []
+    y_candidates.extend(np.max(oy) for _, oy, _, _, _ in overlays if len(oy) > 0)
+    y_max = max(max(y_candidates, default=0.0) * 1.15, 1e-3)
 
     chart.x_range = [0.0, x_max]
-    chart.y_range = [0.0, y1_max]
-    chart.line(x_vals, y1_vals, color=y1_color, width=2.5, label=y1_label)
-    chart.scatter(x_vals, y1_vals, color=y1_color, size=5, style="o")
+    chart.y_range = [0.0, y_max]
+    chart.line(x_vals, y_vals, color=y_color, width=2.5, label=y_label)
+    chart.scatter(x_vals, y_vals, color=y_color, size=5, style="o")
 
-    p2_line = chart.line(x_vals, y2_vals, color=y2_color, width=2.2, style="-", label=y2_label)
-    p2_scat = chart.scatter(x_vals, y2_vals, color=y2_color, size=5, style="o")
-    chart.SetPlotCorner(p2_line, 1)
-    chart.SetPlotCorner(p2_scat, 1)
-
-    right_axis = chart.GetAxis(2)
-    right_axis.SetTitle(y2_label)
-    right_axis.SetRange(0.0, y2_max)
-    right_axis.SetBehavior(1)
-    right_axis.SetGridVisible(False)
+    for ox, oy, o_label, o_color, o_style in overlays:
+        chart.line(ox, oy, color=o_color, width=2.0, style=o_style, label=o_label)
 
     for x_ev, ev_label, ev_color in event_markers:
         if 0.0 < x_ev <= x_max:
-            chart.line([x_ev, x_ev], [0.0, y1_max], color=ev_color, width=1.6, style=":", label=ev_label)
+            chart.line([x_ev, x_ev], [0.0, y_max], color=ev_color, width=1.6, style=":", label=ev_label)
 
-    for y_val, h_label, h_color, on_right in hline_markers:
-        h_line = chart.line([0.0, x_max], [y_val, y_val], color=h_color, width=1.6, style="-.", label=h_label)
-        if on_right:
-            chart.SetPlotCorner(h_line, 1)
+    for y_val, h_label, h_color in hline_markers:
+        chart.line([0.0, x_max], [y_val, y_val], color=h_color, width=1.6, style="-.", label=h_label)
 
-    for px, py, pt_label, pt_color, on_right in point_markers:
-        pt = chart.scatter([px], [py], color=pt_color, size=11, style="d", label=pt_label)
-        if on_right:
-            chart.SetPlotCorner(pt, 1)
+    for px, py, pt_label, pt_color in point_markers:
+        chart.scatter([px], [py], color=pt_color, size=11, style="d", label=pt_label)
 
-    vline = chart.line([x0, x0], [0.0, y1_max], color="dimgray", width=1.8, style="-.")
-    m1 = chart.scatter([x0], [y1_0], color=y1_color, size=12, style="o")
-    m2 = chart.scatter([x0], [y2_0], color=y2_color, size=12, style="o")
-    chart.SetPlotCorner(m2, 1)
-    return MultiChart(chart, vline, m1, m2)
+    vline = chart.line([x0, x0], [0.0, y_max], color="dimgray", width=1.8, style="-.")
+    marker = chart.scatter([x0], [y0], color=y_color, size=12, style="o")
+    return LineChart(chart, vline, marker)
 
-def ui_show_results(steps: list[Step], summary: SummarySteps, markers: EventMarkers) -> None:
-    """Display interactive 3D grain and three vertically stacked dual-axis charts in pure PyVista."""
+def ui_show_results(steps: list[Step], summary: SummarySteps, markers: EventMarkers, ref: ReferenceData | None = None) -> None:
+    """Display interactive 3D grain and three vertically stacked charts in pure PyVista."""
     if not steps:
         return
 
     times = np.array([s.time_s for s in steps])
     pc_mpa = np.array([s.pc_pa * 1e-6 for s in steps])
     thrust_kn = np.array([s.thrust_kn for s in steps])
-    at_cm2 = np.array([s.throat_area_mm2 / 100.0 for s in steps])
-    m_prop = np.array([s.m_prop_kg for s in steps])
     webs_mm = np.array([s.web_mm for s in steps])
     areas_cm2 = np.array([s.burning_area_mm2 / 100.0 for s in steps])
-    kns = np.array([s.kn for s in steps])
 
     win_w, win_h = 1400, 900
     plotter = pv.Plotter(shape=(3, 2), groups=[(list(range(3)), 0), (0, 1), (1, 1), (2, 1)], window_size=(win_w, win_h))
     plotter.set_background("white")
 
+    pc_overlays = ((ref.time_s, ref.pc_mpa, "Reference Pc [MPa]", "green", "-"),) if ref is not None else ()
+    f_overlays = ((ref.time_s, ref.thrust_kn, "Reference F [kN]", "green", "-"),) if ref is not None else ()
+
     plotter.subplot(0, 1)
-    c1_hlines = ((summary.thrust_avg_kn, f"F_avg ({summary.thrust_avg_kn:.2f} kN)", "steelblue", True),)
-    c1 = create_multi_chart(
-        times, pc_mpa, thrust_kn, "Chamber Pressure Pc(t) & Thrust F(t)",
-        "Time [s]", "Pc [MPa]", "Thrust F [kN]", "darkorange", "royalblue",
-        markers.time_events, markers.c1_points, c1_hlines,
-    )
+    c1 = create_line_chart(times, pc_mpa, "Chamber Pressure Pc(t)", "Time [s]", "Pc [MPa]", "darkorange", pc_overlays, markers.time_events, markers.pc_points)
     plotter.add_chart(c1.chart)
 
     plotter.subplot(1, 1)
-    c2 = create_multi_chart(
-        times, at_cm2, kns, "Throat Area At(t) & Klemmung Kn(t)",
-        "Time [s]", "Throat Area At [cm²]", "Kn [-]", "firebrick", "slateblue",
-        markers.time_events, markers.c2_points,
-    )
+    c2_hlines = ((summary.thrust_avg_kn, f"F_avg ({summary.thrust_avg_kn:.2f} kN)", "steelblue"),)
+    c2 = create_line_chart(times, thrust_kn, "Thrust F(t)", "Time [s]", "Thrust F [kN]", "royalblue", f_overlays, markers.time_events, markers.f_points, c2_hlines)
     plotter.add_chart(c2.chart)
 
     plotter.subplot(2, 1)
-    c3 = create_multi_chart(
-        webs_mm, areas_cm2, m_prop, "Burning Area Ab(w) & Propellant Mass m_prop(w)",
-        "Web Burned [mm]", "Area Ab [cm²]", "m_prop [kg]", "seagreen", "darkcyan",
-        markers.web_events, (),
-    )
+    c3 = create_line_chart(webs_mm, areas_cm2, "Burning Area Ab(w)", "Web Burned [mm]", "Area Ab [cm²]", "seagreen", (), markers.web_events)
     plotter.add_chart(c3.chart)
 
     plotter.subplot(0, 0)
@@ -911,14 +894,13 @@ def ui_show_results(steps: list[Step], summary: SummarySteps, markers: EventMark
             name="hud", position="upper_left", font_size=10, color="black",
         )
 
-        for dc, x_val, y1_val, y2_val in (
-            (c1, s.time_s, pc_mpa_val, s.thrust_kn),
-            (c2, s.time_s, at_val, s.kn),
-            (c3, s.web_mm, s.burning_area_mm2 / 100.0, s.m_prop_kg),
+        for dc, x_val, y_val in (
+            (c1, s.time_s, pc_mpa_val),
+            (c2, s.time_s, s.thrust_kn),
+            (c3, s.web_mm, s.burning_area_mm2 / 100.0),
         ):
             dc.vline.update([x_val, x_val], dc.chart.y_range)
-            dc.marker_a.update([x_val], [y1_val])
-            dc.marker_b.update([x_val], [y2_val])
+            dc.marker.update([x_val], [y_val])
 
         slider.GetRepresentation().SetValue(state["idx"])
         plotter.render()
@@ -955,7 +937,8 @@ def main() -> None:
     summary = summarize_steps(steps)
     log_console_step_summary(steps, summary)
     markers = compute_event_markers(steps)
-    ui_show_results(steps, summary, markers)
+    ref = load_reference_data()
+    ui_show_results(steps, summary, markers, ref)
 
 if __name__ == "__main__":
     main()
